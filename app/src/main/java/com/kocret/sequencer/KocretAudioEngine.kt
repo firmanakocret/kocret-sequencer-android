@@ -124,10 +124,15 @@ class KocretAudioEngine(private val context: Context) {
     @Volatile var grooveSolo: Boolean = false
     val grooveFX: KocretFX = KocretFX()
 
+    @Volatile var masterPan: Float = 0f
     @Volatile var clickEnabled: Boolean = true
     @Volatile var clickVolume: Float = 0.72f
+    @Volatile var clickPan: Float = 0f
+    @Volatile var clickSolo: Boolean = false
     @Volatile var cueEnabled: Boolean = true
     @Volatile var cueVolume: Float = 0.80f
+    @Volatile var cuePan: Float = 0f
+    @Volatile var cueSolo: Boolean = false
     @Volatile var cueLeadInBeats: Int = 2 // 1, 2, or 4 beats before Part/Cue
     private var tts: TextToSpeech? = null
     @Volatile private var ttsReady: Boolean = false
@@ -217,14 +222,15 @@ class KocretAudioEngine(private val context: Context) {
                 try {
                     val params = Bundle().apply {
                         putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, vol)
+                        putFloat(TextToSpeech.Engine.KEY_PARAM_PAN, cuePan.coerceIn(-1f, 1f))
                     }
                     tts?.speak(phrase, TextToSpeech.QUEUE_FLUSH, params, "cue_${System.nanoTime()}")
                 } catch (_: Throwable) {
-                    triggerInternalVoice(cueBeepPcm, vol * 0.7f, 0f, 0, true)
+                    triggerInternalVoice(cueBeepPcm, vol * 0.7f, cuePan, 0, true)
                 }
             }
         } else {
-            triggerInternalVoice(cueBeepPcm, vol * 0.7f, 0f, 0, true)
+            triggerInternalVoice(cueBeepPcm, vol * 0.7f, cuePan, 0, true)
         }
     }
 
@@ -232,7 +238,7 @@ class KocretAudioEngine(private val context: Context) {
         val prev = cueEnabled
         cueEnabled = true
         speakVoiceCue("Chorus, one, two, three, four")
-        triggerInternalVoice(cueBeepPcm, cueVolume * 0.5f, 0f, 0, true)
+        triggerInternalVoice(cueBeepPcm, cueVolume * 0.5f, cuePan, 0, true)
         cueEnabled = prev
     }
 
@@ -444,14 +450,15 @@ class KocretAudioEngine(private val context: Context) {
         val bpm = max(40.0, song.bpm)
         val beatSec = 60.0 / bpm
         val stepSec = beatSec * 0.25
-        val anyTrackSolo = song.tracks.any { it.solo } || grooveSolo
+        val anyTrackSolo = song.tracks.any { it.solo } || grooveSolo || clickSolo || cueSolo
         var peakL = 0f
         var peakR = 0f
 
         for (i in 0 until frames) {
             var mainL = 0f
             var mainR = 0f
-            var clickSum = 0f
+            var clickL = 0f
+            var clickR = 0f
 
             // 1. Transport playback (audio tracks + click + section cues)
             if (isPlaying) {
@@ -461,8 +468,8 @@ class KocretAudioEngine(private val context: Context) {
                     lastClickBeatIndex = -1
                 }
 
-                // Metronome Click
-                if (clickEnabled) {
+                // Metronome Click (respects Mute, Solo, Volume & Pan)
+                if (clickEnabled && (!anyTrackSolo || clickSolo)) {
                     val rel = curSec - song.beat1Sec
                     if (rel >= 0.0) {
                         val beatIdx = floor(rel / beatSec).toInt()
@@ -472,7 +479,7 @@ class KocretAudioEngine(private val context: Context) {
                             triggerInternalVoice(
                                 if (isDownbeat) clickHighPcm else clickLowPcm,
                                 clickVolume,
-                                0f,
+                                clickPan,
                                 0,
                                 true
                             )
@@ -480,15 +487,15 @@ class KocretAudioEngine(private val context: Context) {
                     }
                 }
 
-                // Section Pre-Cue Voice & Beep (Lead-in 1/2/4 beats)
-                if (cueEnabled && song.sections.isNotEmpty()) {
+                // Section Pre-Cue Voice & Beep (respects Mute, Solo, Volume & Pan)
+                if (cueEnabled && (!anyTrackSolo || cueSolo) && song.sections.isNotEmpty()) {
                     val leadSec = beatSec * cueLeadInBeats.coerceIn(1, 4)
                     for (si in song.sections.indices) {
                         val s = song.sections[si]
                         val triggerAt = max(0.0, s.startSec - leadSec)
                         if (abs(curSec - triggerAt) < 0.012 && lastCueSectionIdx != si) {
                             lastCueSectionIdx = si
-                            triggerInternalVoice(cueBeepPcm, cueVolume * 0.45f, 0f, 0, true)
+                            triggerInternalVoice(cueBeepPcm, cueVolume * 0.45f, cuePan, 0, true)
                             speakVoiceCue(s.name)
                         }
                     }
@@ -520,7 +527,7 @@ class KocretAudioEngine(private val context: Context) {
                             playheadSec = activeSec.startSec
                             lastClickBeatIndex = -1
                             lastCueSectionIdx = -1
-                            if (cueEnabled) speakVoiceCue("Repeat ${activeSec.name}")
+                            if (cueEnabled && (!anyTrackSolo || cueSolo)) speakVoiceCue("Repeat ${activeSec.name}")
                         }
                     }
                 }
@@ -686,7 +693,8 @@ class KocretAudioEngine(private val context: Context) {
                 }
                 val s = buf[v.pos++]
                 if (v.isClickOrCue) {
-                    clickSum += s * v.gainL
+                    clickL += s * v.gainL
+                    clickR += s * v.gainR
                 } else {
                     grvL += s * v.gainL
                     grvR += s * v.gainR
@@ -734,16 +742,18 @@ class KocretAudioEngine(private val context: Context) {
             var outR: Float
             when (splitRouting) {
                 SplitRoutingMode.STEREO -> {
-                    outL = (mainL + clickSum) * masterVolume
-                    outR = (mainR + clickSum) * masterVolume
+                    val mPanL = min(1f, 1f - masterPan) * masterVolume
+                    val mPanR = min(1f, 1f + masterPan) * masterVolume
+                    outL = (mainL + clickL) * mPanL
+                    outR = (mainR + clickR) * mPanR
                 }
                 SplitRoutingMode.LEFT_CLICK_RIGHT_MAIN -> {
-                    outL = clickSum * masterVolume
+                    outL = (clickL + clickR) * 0.5f * masterVolume
                     outR = (mainL + mainR) * 0.5f * masterVolume
                 }
                 SplitRoutingMode.LEFT_MAIN_RIGHT_CLICK -> {
                     outL = (mainL + mainR) * 0.5f * masterVolume
-                    outR = clickSum * masterVolume
+                    outR = (clickL + clickR) * 0.5f * masterVolume
                 }
             }
 
@@ -1261,6 +1271,29 @@ class KocretAudioEngine(private val context: Context) {
     // ------------------------------------------------------------------------
     // Multitrack Audio Import & Native AudioRecord
     // ------------------------------------------------------------------------
+    fun addAudioTrackFromPcm(
+        displayName: String,
+        stereo: FloatArray,
+        filePath: String? = null,
+        customColor: Int? = null
+    ): KocretTrack {
+        val dur = (stereo.size / 2).toDouble() / SAMPLE_RATE
+        val tr = KocretTrack(
+            name = displayName.substringBeforeLast('.').take(22),
+            filePath = filePath,
+            color = customColor ?: KocretPalette.sectionColors[currentSong.tracks.size % KocretPalette.sectionColors.size]
+        )
+        tr.pcmStereo = stereo
+        tr.durationSec = dur
+        tr.origBpm = currentSong.bpm
+        tr.peaks = computeWaveformPeaks(stereo, 600)
+        tr.clips.add(KocretClip(name = tr.name, startOffsetSec = 0.0, trimStartSec = 0.0, clipDurationSec = dur))
+        currentSong.tracks.add(tr)
+        if (dur + 8.0 > currentSong.durationSec) currentSong.durationSec = dur + 8.0
+        notifyStatus("Stem '${tr.name}' dimuat (${String.format("%.1f", dur)} dtk).")
+        return tr
+    }
+
     fun addAudioTrackFromUri(uri: Uri, displayName: String): KocretTrack? {
         val stereo = decodeAudioUriToStereoFloat(uri) ?: return null
         val dur = (stereo.size / 2).toDouble() / SAMPLE_RATE
@@ -1451,7 +1484,7 @@ class KocretAudioEngine(private val context: Context) {
         return out
     }
 
-    private fun decodeAudioUriToStereoFloat(uri: Uri): FloatArray? {
+    fun decodeAudioUriToStereoFloat(uri: Uri): FloatArray? {
         // Fast path for WAV files
         try {
             context.contentResolver.openInputStream(uri)?.use { ins ->
@@ -1749,10 +1782,15 @@ class KocretAudioEngine(private val context: Context) {
                 put("grooveVolume", grooveVolume.toDouble())
                 put("groovePan", groovePan.toDouble())
                 put("grooveFX", grooveFX.toJson())
+                put("masterPan", masterPan.toDouble())
                 put("clickVolume", clickVolume.toDouble())
                 put("clickEnabled", clickEnabled)
+                put("clickPan", clickPan.toDouble())
+                put("clickSolo", clickSolo)
                 put("cueEnabled", cueEnabled)
                 put("cueVolume", cueVolume.toDouble())
+                put("cuePan", cuePan.toDouble())
+                put("cueSolo", cueSolo)
                 put("cueLeadInBeats", cueLeadInBeats)
                 put("splitRouting", splitRouting.ordinal)
             }
@@ -1796,10 +1834,15 @@ class KocretAudioEngine(private val context: Context) {
             grooveVolume = root.optDouble("grooveVolume", grooveVolume.toDouble()).toFloat()
             groovePan = root.optDouble("groovePan", groovePan.toDouble()).toFloat()
             grooveFX.loadFromJson(root.optJSONObject("grooveFX"))
+            masterPan = root.optDouble("masterPan", masterPan.toDouble()).toFloat().coerceIn(-1f, 1f)
             clickVolume = root.optDouble("clickVolume", clickVolume.toDouble()).toFloat()
             clickEnabled = root.optBoolean("clickEnabled", clickEnabled)
+            clickPan = root.optDouble("clickPan", clickPan.toDouble()).toFloat().coerceIn(-1f, 1f)
+            clickSolo = root.optBoolean("clickSolo", clickSolo)
             cueEnabled = root.optBoolean("cueEnabled", cueEnabled)
             cueVolume = root.optDouble("cueVolume", cueVolume.toDouble()).toFloat()
+            cuePan = root.optDouble("cuePan", cuePan.toDouble()).toFloat().coerceIn(-1f, 1f)
+            cueSolo = root.optBoolean("cueSolo", cueSolo)
             cueLeadInBeats = root.optInt("cueLeadInBeats", cueLeadInBeats).coerceIn(1, 4)
             val sr = root.optInt("splitRouting", 0)
             splitRouting = SplitRoutingMode.values().getOrElse(sr) { SplitRoutingMode.STEREO }

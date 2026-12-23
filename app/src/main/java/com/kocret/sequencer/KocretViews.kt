@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.RectF
 import android.os.SystemClock
 import android.view.MotionEvent
@@ -435,9 +436,12 @@ class KocretTimelineView(context: Context) : View(context) {
     var onClipModified: ((String) -> Unit)? = null
     var onTrackMixChanged: (() -> Unit)? = null
     var onOpenTrackFx: ((Int) -> Unit)? = null
+    var onAddMarkerRequested: (() -> Unit)? = null
 
     private val density = resources.displayMetrics.density
-    private val rulerH = 26f * density
+    private val timeRulerH = 24f * density
+    private val markerLaneH = 22f * density
+    private val rulerH = timeRulerH + markerLaneH
     private val trackH = 74f * density
     private val headerW = 162f * density
     private val handleHitPx = 18f * density
@@ -500,44 +504,117 @@ class KocretTimelineView(context: Context) : View(context) {
         val beatSec = 60.0 / max(40.0, song.bpm)
         val barSec = beatSec * max(1, song.meter)
 
-        // Ruler
-        paint.color = Color.rgb(26, 31, 44)
-        canvas.drawRect(0f, 0f, width.toFloat(), rulerH, paint)
+        // Row A: Time & Bar Ruler (top 24dp)
+        paint.color = Color.rgb(22, 27, 39)
+        canvas.drawRect(0f, 0f, width.toFloat(), timeRulerH, paint)
+        // Row B: Dedicated Marker / Section / Cue Lane (next 22dp)
+        paint.color = Color.rgb(18, 22, 33)
+        canvas.drawRect(0f, timeRulerH, width.toFloat(), rulerH, paint)
+        paint.color = Color.rgb(44, 52, 74)
+        paint.strokeWidth = 1f * density
+        canvas.drawLine(0f, timeRulerH, width.toFloat(), timeRulerH, paint)
+        canvas.drawLine(0f, rulerH, width.toFloat(), rulerH, paint)
 
-        // Bar grid lines
+        // Left corner labels for Time Ruler & Marker Lane
+        paint.color = Color.rgb(26, 31, 44)
+        canvas.drawRect(0f, 0f, headerW - 2f * density, rulerH, paint)
+        paint.color = Color.rgb(44, 52, 74)
+        canvas.drawLine(0f, timeRulerH, headerW - 2f * density, timeRulerH, paint)
+        canvas.drawLine(headerW - 2f * density, 0f, headerW - 2f * density, height.toFloat(), paint)
+
+        textPaint.color = Color.rgb(148, 163, 184)
+        textPaint.textSize = 8.5f * density
+        textPaint.isFakeBoldText = true
+        canvas.drawText("BAR / TIME", 8f * density, timeRulerH * 0.66f, textPaint)
+        textPaint.color = Color.rgb(96, 165, 250)
+        canvas.drawText("+ MARKERS", 8f * density, timeRulerH + markerLaneH * 0.66f, textPaint)
+
+        // Bar grid lines, Beat sub-ticks & Time Ruler stamps (00:00, 00:05, ...)
+        val pps = pxPerSec()
+        val minLabelGapPx = 42f * density
+        var lastBarLblX = -999f
         var barIdx = 0
         var t = song.beat1Sec
-        textPaint.textSize = 9f * density
-        textPaint.isFakeBoldText = false
+        val meter = max(1, song.meter)
         while (t < song.durationSec) {
             val x = xForSec(t)
             if (x > width) break
-            paint.color = Color.rgb(38, 45, 62)
-            paint.strokeWidth = 1f * density
-            canvas.drawLine(x, rulerH, x, height.toFloat(), paint)
-            textPaint.color = Color.rgb(155, 168, 192)
-            canvas.drawText("B${barIdx + 1}", x + 3f * density, rulerH * 0.7f, textPaint)
+            if (x >= headerW) {
+                // Full bar line down through tracks
+                paint.color = Color.rgb(38, 46, 64)
+                paint.strokeWidth = 1f * density
+                canvas.drawLine(x, timeRulerH, x, height.toFloat(), paint)
+                // Top ruler tick
+                paint.color = Color.rgb(100, 116, 148)
+                canvas.drawLine(x, 0f, x, timeRulerH, paint)
+
+                // Draw Bar number + mm:ss timestamp cleanly without overlap
+                if (x - lastBarLblX >= minLabelGapPx) {
+                    textPaint.color = Color.rgb(226, 232, 240)
+                    textPaint.textSize = 8.5f * density
+                    textPaint.isFakeBoldText = true
+                    canvas.drawText("B${barIdx + 1}", x + 3f * density, 10.5f * density, textPaint)
+
+                    val secInt = max(0, t.toInt())
+                    val mm = secInt / 60
+                    val ss = secInt % 60
+                    textPaint.color = Color.rgb(130, 148, 178)
+                    textPaint.textSize = 7.5f * density
+                    textPaint.isFakeBoldText = false
+                    canvas.drawText(String.format("%d:%02d", mm, ss), x + 3f * density, 20.5f * density, textPaint)
+                    lastBarLblX = x
+                }
+            }
+
+            // Beat sub-ticks inside bar when zoomed in enough
+            if (beatSec * pps >= 10f * density) {
+                for (b in 1 until meter) {
+                    val bx = xForSec(t + b * beatSec)
+                    if (bx >= headerW && bx <= width) {
+                        paint.color = Color.rgb(66, 78, 104)
+                        paint.strokeWidth = 1f * density
+                        canvas.drawLine(bx, timeRulerH - 6f * density, bx, timeRulerH, paint)
+                        paint.color = Color.argb(55, 56, 68, 94)
+                        canvas.drawLine(bx, rulerH, bx, height.toFloat(), paint)
+                    }
+                }
+            }
+
             t += barSec
             barIdx++
         }
 
-        // Loop highlight
+        // Loop range bracket highlight across Time Ruler + Marker Lane
         if (eng.loopEnabled && eng.loopEndSec > eng.loopStartSec) {
-            paint.color = Color.argb(45, 245, 158, 11)
-            canvas.drawRect(xForSec(eng.loopStartSec), 0f, xForSec(eng.loopEndSec), rulerH, paint)
+            val lx0 = max(headerW, xForSec(eng.loopStartSec))
+            val lx1 = xForSec(eng.loopEndSec)
+            paint.color = Color.argb(55, 245, 158, 11)
+            canvas.drawRect(lx0, 0f, lx1, rulerH, paint)
+            paint.color = Color.rgb(245, 158, 11)
+            canvas.drawRect(lx0, 0f, lx1, 3f * density, paint)
         }
 
-        // Sections & Voice Cues on ruler
+        // Dedicated Marker Lane: Section Markers & Voice Cues + Vertical Guide Lines
         for (sec in song.sections) {
             val sx = xForSec(sec.startSec)
+            if (sx < headerW - 80f * density || sx > width) continue
+            // Vertical subtle marker guide line through all tracks
+            if (sx >= headerW) {
+                paint.color = Color.argb(75, Color.red(sec.color), Color.green(sec.color), Color.blue(sec.color))
+                paint.strokeWidth = 1.2f * density
+                canvas.drawLine(sx, timeRulerH, sx, height.toFloat(), paint)
+            }
+            // Marker flag pill inside Marker Lane
+            val lbl = if (sec.isCueOnly) "CUE:${sec.name.take(8)}" else sec.name.take(11)
+            textPaint.textSize = 8.5f * density
+            textPaint.isFakeBoldText = true
+            val pillW = max(46f * density, textPaint.measureText(lbl) + 12f * density)
+            val pillL = max(headerW, sx)
             paint.color = sec.color
-            val tagW = if (sec.isCueOnly) 66f * density else 74f * density
-            rectF.set(sx, 2f * density, sx + tagW, rulerH - 2f * density)
+            rectF.set(pillL, timeRulerH + 2.5f * density, pillL + pillW, rulerH - 2.5f * density)
             canvas.drawRoundRect(rectF, 4f * density, 4f * density, paint)
             textPaint.color = Color.BLACK
-            textPaint.isFakeBoldText = true
-            val lbl = if (sec.isCueOnly) "CUE:${sec.name.take(7)}" else sec.name.take(10)
-            canvas.drawText(lbl, sx + 5f * density, rulerH * 0.68f, textPaint)
+            canvas.drawText(lbl, pillL + 5f * density, rulerH - 6.5f * density, textPaint)
         }
 
         // Audio tracks
@@ -698,11 +775,18 @@ class KocretTimelineView(context: Context) : View(context) {
             }
         }
 
-        // Playhead line
-        val phX = xForSec(eng.playheadSec)
+        // Playhead handle triangle + vertical line
+        val phX = max(headerW, xForSec(eng.playheadSec))
         paint.color = Color.rgb(255, 180, 32)
         paint.strokeWidth = 2f * density
         canvas.drawLine(phX, 0f, phX, height.toFloat(), paint)
+        val triPath = Path().apply {
+            moveTo(phX - 6f * density, 0f)
+            lineTo(phX + 6f * density, 0f)
+            lineTo(phX, 10f * density)
+            close()
+        }
+        canvas.drawPath(triPath, paint)
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -725,8 +809,15 @@ class KocretTimelineView(context: Context) : View(context) {
                 dragDidMove = false
                 dragStartX = x
 
+                // 0. Tap on "+ MARKERS" corner header -> add marker at playhead
+                if (x < headerW && y >= timeRulerH && y < rulerH) {
+                    onAddMarkerRequested?.invoke()
+                    return true
+                }
+
                 // 1. Track header tap -> M / S / FX / W buttons, Volume Fader drag, or select track
                 if (x < headerW) {
+                    if (y < rulerH) return true
                     val idx = floor((y - rulerH) / trackH).toInt()
                     if (idx in eng.currentSong.tracks.indices) {
                         selectedTrackIndex = idx
@@ -787,8 +878,19 @@ class KocretTimelineView(context: Context) : View(context) {
                     return true
                 }
 
-                // 2. Ruler tap -> scrub playhead
+                // 2. Marker Lane tap -> jump to tapped marker; Time Ruler tap -> scrub playhead
                 if (y < rulerH) {
+                    if (y >= timeRulerH) {
+                        // Check if user tapped a marker flag in Marker Lane
+                        for (sec in eng.currentSong.sections) {
+                            val sx = max(headerW, xForSec(sec.startSec))
+                            if (x >= sx - 4f * density && x <= sx + 74f * density) {
+                                onSeek?.invoke(sec.startSec)
+                                invalidate()
+                                return true
+                            }
+                        }
+                    }
                     parent?.requestDisallowInterceptTouchEvent(true)
                     dragMode = 4
                     onSeek?.invoke(snapSec(secForX(x)))

@@ -21,7 +21,9 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
+import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.ProgressBar
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
@@ -40,6 +42,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -129,6 +132,31 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
     private val tapTimes = ArrayDeque<Long>()
 
     // File pickers
+    private lateinit var aiOfflineStatusText: TextView
+    private var pendingOfflineFourStem = false
+    private var pendingImportOnnxSpec: KocretOnnxStemSplitter.ModelSpec = KocretOnnxStemSplitter.MODEL_VOCALS
+
+    private val pickOfflineSplitAudio = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            val name = queryDisplayName(uri) ?: "Audio"
+            runOfflineSplitFromUri(uri, name, pendingOfflineFourStem)
+        }
+    }
+
+    private val pickLocalOnnxModel = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            val spec = pendingImportOnnxSpec
+            setStatus("Mengimpor model ${spec.stemLabel} (.onnx)...")
+            Thread {
+                val ok = KocretOnnxStemSplitter.importLocalModel(this, uri, spec)
+                runOnUiThread {
+                    refreshOfflineAiStatus()
+                    setStatus(if (ok) "Model ${spec.displayName} berhasil diimpor!" else "Gagal mengimpor file .onnx (pastikan file valid).")
+                }
+            }.start()
+        }
+    }
+
     private val pickAudioTrack = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             val name = queryDisplayName(uri) ?: "Audio.wav"
@@ -709,13 +737,24 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
         return row
     }
 
+    private fun formatPanLabel(p: Int): String {
+        val v = p - 100
+        return when {
+            v < -2 -> "L${-v}"
+            v > 2 -> "R$v"
+            else -> "C"
+        }
+    }
+
     private fun buildPerformMixerRow(
         title: String,
         accent: Int,
         volPct: Int,
+        panVal: Float,
         muted: Boolean,
         solo: Boolean,
         onVol: (Int) -> Unit,
+        onPan: (Float) -> Unit,
         onMute: (() -> Unit)?,
         onSolo: (() -> Unit)?,
         onFx: (() -> Unit)? = null,
@@ -784,6 +823,35 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
             })
         }
         card.addView(sb)
+
+        val panRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val panInt = ((panVal + 1f) * 100f).toInt().coerceIn(0, 200)
+        val panLbl = TextView(this).apply {
+            text = "Pan: ${formatPanLabel(panInt)}"
+            setTextColor(Color.rgb(148, 163, 184))
+            textSize = 8.5f
+            typeface = Typeface.MONOSPACE
+            layoutParams = LinearLayout.LayoutParams(dp(56), ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        val panSb = SeekBar(this).apply {
+            max = 200
+            progress = panInt
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                    panLbl.text = "Pan: ${formatPanLabel(p)}"
+                    if (fromUser) onPan((p - 100) / 100f)
+                }
+                override fun onStartTrackingTouch(s: SeekBar?) {}
+                override fun onStopTrackingTouch(s: SeekBar?) {}
+            })
+        }
+        panRow.addView(panLbl)
+        panRow.addView(panSb)
+        card.addView(panRow)
         return card
     }
 
@@ -793,28 +861,34 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
 
         // Master
         performMixerContainer.addView(buildPerformMixerRow(
-            "MASTER", Color.rgb(245, 158, 11), (engine.masterVolume * 100).toInt(), false, false,
-            onVol = { engine.masterVolume = it / 100f }, onMute = null, onSolo = null
+            "MASTER", Color.rgb(245, 158, 11), (engine.masterVolume * 100).toInt(), engine.masterPan, false, false,
+            onVol = { engine.masterVolume = it / 100f },
+            onPan = { engine.masterPan = it },
+            onMute = null, onSolo = null
         ))
         // Groove Bus
         performMixerContainer.addView(buildPerformMixerRow(
-            "GROOVE BUS", Color.rgb(251, 191, 36), (engine.grooveVolume * 100).toInt(), engine.grooveMuted, engine.grooveSolo,
+            "GROOVE BUS", Color.rgb(251, 191, 36), (engine.grooveVolume * 100).toInt(), engine.groovePan, engine.grooveMuted, engine.grooveSolo,
             onVol = { engine.grooveVolume = it / 100f },
+            onPan = { engine.groovePan = it },
             onMute = { engine.grooveMuted = !engine.grooveMuted; rebuildMixerUI() },
             onSolo = { engine.grooveSolo = !engine.grooveSolo; rebuildMixerUI() }
         ))
-        // Click & Cue
+        // Click (Metronome) — Pan + Mute + Solo
         performMixerContainer.addView(buildPerformMixerRow(
-            "CLICK", Color.rgb(56, 189, 248), (engine.clickVolume * 100).toInt(), !engine.clickEnabled, false,
+            "CLICK", Color.rgb(56, 189, 248), (engine.clickVolume * 100).toInt(), engine.clickPan, !engine.clickEnabled, engine.clickSolo,
             onVol = { engine.clickVolume = it / 100f },
+            onPan = { engine.clickPan = it },
             onMute = { engine.clickEnabled = !engine.clickEnabled; refreshTransport(); rebuildMixerUI() },
-            onSolo = null
+            onSolo = { engine.clickSolo = !engine.clickSolo; rebuildMixerUI() }
         ))
+        // Cue — Pan + Mute + Solo
         performMixerContainer.addView(buildPerformMixerRow(
-            "CUE", Color.rgb(168, 85, 247), (engine.cueVolume * 100).toInt(), !engine.cueEnabled, false,
+            "CUE", Color.rgb(168, 85, 247), (engine.cueVolume * 100).toInt(), engine.cuePan, !engine.cueEnabled, engine.cueSolo,
             onVol = { engine.cueVolume = it / 100f },
+            onPan = { engine.cuePan = it },
             onMute = { engine.cueEnabled = !engine.cueEnabled; rebuildMixerUI() },
-            onSolo = null
+            onSolo = { engine.cueSolo = !engine.cueSolo; rebuildMixerUI() }
         ))
 
         // Audio Tracks
@@ -828,8 +902,9 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
         } else {
             for ((idx, tr) in engine.currentSong.tracks.withIndex()) {
                 performMixerContainer.addView(buildPerformMixerRow(
-                    tr.name, tr.color, (tr.volume * 100).toInt(), tr.muted, tr.solo,
+                    tr.name, tr.color, (tr.volume * 100).toInt(), tr.pan, tr.muted, tr.solo,
                     onVol = { tr.volume = it / 100f; timelineView.invalidate() },
+                    onPan = { tr.pan = it; timelineView.invalidate() },
                     onMute = { tr.muted = !tr.muted; timelineView.invalidate(); rebuildMixerUI() },
                     onSolo = { tr.solo = !tr.solo; timelineView.invalidate(); rebuildMixerUI() },
                     onFx = { showTrackFxDialog(idx) },
@@ -922,6 +997,7 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
             onClipModified = { msg -> setStatus(msg) }
             onTrackMixChanged = { rebuildMixerUI() }
             onOpenTrackFx = { idx -> showTrackFxDialog(idx) }
+            onAddMarkerRequested = { showQuickAddMarkerAtPlayheadDialog() }
         }
         vScroll.addView(timelineView)
         hScroll.addView(vScroll)
@@ -976,8 +1052,9 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
         mixerChannelsContainer.removeAllViews()
         if (showingKitMixer) {
             for (kp in engine.kitPieces) {
-                mixerChannelsContainer.addView(buildChannelCard(kp.name, kp.color, (kp.volume * 100).toInt(), kp.muted, false,
+                mixerChannelsContainer.addView(buildChannelCard(kp.name, kp.color, (kp.volume * 100).toInt(), kp.pan, kp.muted, false,
                     onVol = { kp.volume = it / 100f },
+                    onPan = { kp.pan = it },
                     onMute = { kp.muted = !kp.muted; rebuildMixerUI() },
                     onSolo = null,
                     extraInfo = if (kp.midiChannel > 0) "Ch${kp.midiChannel} N${kp.midiNote}" else "N${kp.midiNote}"
@@ -986,30 +1063,38 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
             return
         }
 
-        // Master
-        mixerChannelsContainer.addView(buildChannelCard("MASTER", Color.rgb(245, 158, 11), (engine.masterVolume * 100).toInt(), false, false,
-            onVol = { engine.masterVolume = it / 100f }, onMute = null, onSolo = null, extraInfo = engine.splitRouting.label
+        // Master (Vol + Pan)
+        mixerChannelsContainer.addView(buildChannelCard("MASTER", Color.rgb(245, 158, 11), (engine.masterVolume * 100).toInt(), engine.masterPan, false, false,
+            onVol = { engine.masterVolume = it / 100f },
+            onPan = { engine.masterPan = it },
+            onMute = null, onSolo = null, extraInfo = engine.splitRouting.label
         ))
 
-        // Groove Bus + FX sliders
+        // Groove Bus + Pan + FX sliders
         mixerChannelsContainer.addView(buildGrooveBusCard())
 
-        // Click & Cue
-        mixerChannelsContainer.addView(buildChannelCard("CLICK", Color.rgb(56, 189, 248), (engine.clickVolume * 100).toInt(), !engine.clickEnabled, false,
+        // Click (Metronome) — Vol + Pan + Mute + Solo
+        mixerChannelsContainer.addView(buildChannelCard("CLICK", Color.rgb(56, 189, 248), (engine.clickVolume * 100).toInt(), engine.clickPan, !engine.clickEnabled, engine.clickSolo,
             onVol = { engine.clickVolume = it / 100f },
+            onPan = { engine.clickPan = it },
             onMute = { engine.clickEnabled = !engine.clickEnabled; refreshTransport(); rebuildMixerUI() },
-            onSolo = null, extraInfo = "Metronome"
+            onSolo = { engine.clickSolo = !engine.clickSolo; rebuildMixerUI() },
+            extraInfo = "Metronome"
         ))
-        mixerChannelsContainer.addView(buildChannelCard("CUE", Color.rgb(168, 85, 247), (engine.cueVolume * 100).toInt(), !engine.cueEnabled, false,
+        // Cue — Vol + Pan + Mute + Solo
+        mixerChannelsContainer.addView(buildChannelCard("CUE", Color.rgb(168, 85, 247), (engine.cueVolume * 100).toInt(), engine.cuePan, !engine.cueEnabled, engine.cueSolo,
             onVol = { engine.cueVolume = it / 100f },
+            onPan = { engine.cuePan = it },
             onMute = { engine.cueEnabled = !engine.cueEnabled; rebuildMixerUI() },
-            onSolo = null, extraInfo = "Pre-Cue"
+            onSolo = { engine.cueSolo = !engine.cueSolo; rebuildMixerUI() },
+            extraInfo = "Pre-Cue"
         ))
 
-        // Audio tracks
+        // Audio tracks — Vol + Pan + Mute + Solo + FX
         for ((idx, tr) in engine.currentSong.tracks.withIndex()) {
-            mixerChannelsContainer.addView(buildChannelCard(tr.name, tr.color, (tr.volume * 100).toInt(), tr.muted, tr.solo,
+            mixerChannelsContainer.addView(buildChannelCard(tr.name, tr.color, (tr.volume * 100).toInt(), tr.pan, tr.muted, tr.solo,
                 onVol = { tr.volume = it / 100f; timelineView.invalidate() },
+                onPan = { tr.pan = it; timelineView.invalidate() },
                 onMute = { tr.muted = !tr.muted; timelineView.invalidate(); rebuildMixerUI() },
                 onSolo = { tr.solo = !tr.solo; timelineView.invalidate(); rebuildMixerUI() },
                 extraInfo = if (tr.fx.hasActiveFx()) "FX ON" else if (tr.warpEnabled) "WARP" else "Audio",
@@ -1020,14 +1105,17 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
     }
 
     private fun buildGrooveBusCard(): View {
+        val outer = ScrollView(this).apply {
+            setBackgroundColor(Color.rgb(24, 29, 42))
+            layoutParams = LinearLayout.LayoutParams(dp(152), ViewGroup.LayoutParams.MATCH_PARENT).apply { marginEnd = dp(6) }
+        }
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.rgb(24, 29, 42))
             setPadding(dp(8), dp(6), dp(8), dp(6))
-            layoutParams = LinearLayout.LayoutParams(dp(146), ViewGroup.LayoutParams.MATCH_PARENT).apply { marginEnd = dp(6) }
         }
         card.addView(TextView(this).apply { text = "GROOVE BUS"; setTextColor(Color.rgb(245, 158, 11)); textSize = 11f; typeface = Typeface.DEFAULT_BOLD })
         card.addView(makeSmallSlider("Vol", (engine.grooveVolume * 100).toInt(), 120, { "$it%" }) { engine.grooveVolume = it / 100f })
+        card.addView(makeSmallSlider("Pan", ((engine.groovePan + 1f) * 100f).toInt().coerceIn(0, 200), 200, { formatPanLabel(it) }) { engine.groovePan = (it - 100) / 100f })
         card.addView(makeSmallSlider("EQ Low", (engine.grooveFX.eqLowDb + 12f).toInt(), 24, { val d = it - 12; if (d > 0) "+${d}dB" else "${d}dB" }) { engine.grooveFX.eqLowDb = it - 12f })
         card.addView(makeSmallSlider("EQ Hi", (engine.grooveFX.eqHighDb + 12f).toInt(), 24, { val d = it - 12; if (d > 0) "+${d}dB" else "${d}dB" }) { engine.grooveFX.eqHighDb = it - 12f })
         card.addView(makeSmallSlider("Delay", (engine.grooveFX.delayMix * 100).toInt(), 100, { "$it%" }) { engine.grooveFX.delayMix = it / 100f })
@@ -1040,31 +1128,37 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
             engine.grooveSolo = !engine.grooveSolo; rebuildMixerUI()
         }.apply { layoutParams = LinearLayout.LayoutParams(dp(36), dp(26)) })
         card.addView(row)
-        return card
+        outer.addView(card)
+        return outer
     }
 
     private fun buildChannelCard(
         title: String,
         accent: Int,
         volPct: Int,
+        panVal: Float,
         muted: Boolean,
         solo: Boolean,
         onVol: (Int) -> Unit,
+        onPan: (Float) -> Unit,
         onMute: (() -> Unit)?,
         onSolo: (() -> Unit)?,
         extraInfo: String,
         onFx: (() -> Unit)? = null,
         fxActive: Boolean = false
     ): View {
+        val outer = ScrollView(this).apply {
+            setBackgroundColor(Color.rgb(22, 26, 38))
+            layoutParams = LinearLayout.LayoutParams(dp(132), ViewGroup.LayoutParams.MATCH_PARENT).apply { marginEnd = dp(6) }
+        }
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.rgb(22, 26, 38))
             setPadding(dp(8), dp(6), dp(8), dp(6))
-            layoutParams = LinearLayout.LayoutParams(dp(118), ViewGroup.LayoutParams.MATCH_PARENT).apply { marginEnd = dp(6) }
         }
-        card.addView(TextView(this).apply { text = title.take(12); setTextColor(accent); textSize = 11f; typeface = Typeface.DEFAULT_BOLD })
+        card.addView(TextView(this).apply { text = title.take(13); setTextColor(accent); textSize = 11f; typeface = Typeface.DEFAULT_BOLD })
         card.addView(TextView(this).apply { text = extraInfo; setTextColor(Color.rgb(148, 163, 184)); textSize = 9.5f })
         card.addView(makeSmallSlider("Vol", volPct, 120, { "$it%" }, onVol))
+        card.addView(makeSmallSlider("Pan", ((panVal + 1f) * 100f).toInt().coerceIn(0, 200), 200, { formatPanLabel(it) }) { onPan((it - 100) / 100f) })
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(4), 0, 0) }
         if (onMute != null) {
             row.addView(makePill("M", if (muted) Color.rgb(185, 28, 28) else Color.rgb(34, 40, 56), Color.rgb(100, 116, 139), Color.WHITE, 10.5f, onMute).apply {
@@ -1082,7 +1176,8 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
             })
         }
         card.addView(row)
-        return card
+        outer.addView(card)
+        return outer
     }
 
     private fun makeSmallSlider(
@@ -1585,29 +1680,72 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
         val scroll = ScrollView(this)
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(dp(8), dp(8), dp(8), dp(8)) }
 
-        // Card 1: Online AI Stem Splitter
+        // Card 1: Offline AI Stem Splitter (ONNX On-Demand + RAM Guard) & Online GPU Cloud
         val c1 = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.rgb(22, 26, 38)); setPadding(dp(10), dp(10), dp(10), dp(10))
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) }
+            orientation = LinearLayout.VERTICAL; background = makeCardBg(); setPadding(dp(10), dp(10), dp(10), dp(10))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.15f).apply { marginEnd = dp(8) }
         }
-        c1.addView(TextView(this).apply { text = "ONLINE AI STEM SPLIT"; setTextColor(Color.rgb(255, 190, 64)); textSize = 12f; typeface = Typeface.DEFAULT_BOLD })
+        val ramInfo = KocretOnnxStemSplitter.checkRam(this)
         c1.addView(TextView(this).apply {
-            text = "Pisahkan Vocal, Drum, Bass & Instrumen cepat lewat cloud gratis, lalu muat hasilnya lewat '+ Audio/Stem' di tab Arrange."
-            setTextColor(Color.rgb(180, 192, 215)); textSize = 11f; setPadding(0, dp(4), 0, dp(8))
+            text = "OFFLINE AI STEM SPLIT (ONNX)"
+            setTextColor(Color.rgb(74, 222, 128)); textSize = 12f; typeface = Typeface.DEFAULT_BOLD
         })
-        c1.background = makeCardBg()
+        c1.addView(TextView(this).apply {
+            text = if (ramInfo.isRecommended) {
+                String.format("RAM HP: %.1f GB — Siap Split Offline HQ (tanpa bocoran)", ramInfo.totalGb)
+            } else {
+                String.format("RAM HP: %.1f GB — Disarankan AI GPU Online (min. 6 GB untuk Offline)", ramInfo.totalGb)
+            }
+            setTextColor(if (ramInfo.isRecommended) Color.rgb(134, 239, 172) else Color.rgb(251, 191, 36))
+            textSize = 10f
+            setPadding(0, dp(3), 0, dp(2))
+        })
+        aiOfflineStatusText = TextView(this).apply {
+            text = KocretOnnxStemSplitter.downloadedModelsSummary(this@MainActivity)
+            setTextColor(Color.rgb(165, 180, 205)); textSize = 9.5f; setPadding(0, 0, 0, dp(6))
+        }
+        c1.addView(aiOfflineStatusText)
+
+        c1.addView(makePill("Split Offline 2-Stem (Vocal + Inst)", Color.rgb(22, 101, 52), Color.rgb(74, 222, 128)) {
+            startOfflineStemSplitFlow(fourStem = false)
+        }.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(30)).apply { bottomMargin = dp(5) } })
+
+        c1.addView(makePill("Split Offline 4-Stem (Voc/Drum/Bass/Other)", Color.rgb(30, 64, 110), Color.rgb(96, 165, 250)) {
+            startOfflineStemSplitFlow(fourStem = true)
+        }.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(30)).apply { bottomMargin = dp(5) } })
+
+        val onnxUtilRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(28)).apply { bottomMargin = dp(10) }
+        }
+        onnxUtilRow.addView(makePill("Import .ONNX", Color.rgb(34, 40, 56), Color.rgb(100, 116, 139), Color.WHITE, 9.5f) {
+            showImportLocalOnnxDialog()
+        }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply { marginEnd = dp(5) } })
+        onnxUtilRow.addView(makePill("Hapus Cache AI", Color.rgb(75, 28, 32), Color.rgb(185, 28, 28), Color.WHITE, 9.5f) {
+            val n = KocretOnnxStemSplitter.clearDownloadedModels(this)
+            refreshOfflineAiStatus()
+            setStatus(if (n > 0) "$n model AI ONNX dihapus dari penyimpanan HP." else "Tidak ada cache model AI untuk dihapus.")
+        }.apply { layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f) })
+        c1.addView(onnxUtilRow)
+
+        // Online GPU Cloud section (ideal for 3 GB / 4 GB RAM phones)
+        c1.addView(TextView(this).apply {
+            text = "ONLINE AI GPU (RINGAN — COCOK RAM 3 GB)"
+            setTextColor(Color.rgb(255, 190, 64)); textSize = 11f; typeface = Typeface.DEFAULT_BOLD
+            setPadding(0, dp(2), 0, dp(4))
+        })
         c1.addView(makePill("OBRA AI GPU — 4 & 6 Stem WAV", Color.rgb(30, 62, 92), Color.rgb(64, 166, 242)) {
             startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://obra.ai")))
-        }.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(30)).apply { bottomMargin = dp(5) } })
+        }.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(28)).apply { bottomMargin = dp(4) } })
         c1.addView(makePill("AudioCleaner AI — 6 Stem Gratis", Color.rgb(46, 41, 87), Color.rgb(148, 107, 242)) {
             startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://audiocleaner.ai/audio-splitter")))
-        }.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(30)).apply { bottomMargin = dp(5) } })
+        }.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(28)).apply { bottomMargin = dp(4) } })
         c1.addView(makePill("Vocuno AI — 4 Stem Cepat", Color.rgb(36, 66, 56), Color.rgb(64, 199, 140)) {
             startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://vocalremover.org/splitter-ai")))
-        }.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(30)).apply { bottomMargin = dp(6) } })
+        }.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(28)).apply { bottomMargin = dp(5) } })
         c1.addView(makePill("Muat Hasil Stem ke Arrange", Color.rgb(242, 143, 26), Color.rgb(255, 190, 64), Color.BLACK) {
             selectTab(1); pickAudioTrack.launch(arrayOf("audio/*"))
-        }.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(32)) })
+        }.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(30)) })
         row.addView(c1)
 
         // Card 2: Audio Routing & Voice Cue
@@ -2452,6 +2590,298 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
         timelineView.requestLayout()
         timelineView.invalidate()
         setStatus("Redo edit waveform pada '${tr.name}'.")
+    }
+
+    private fun refreshOfflineAiStatus() {
+        if (::aiOfflineStatusText.isInitialized) {
+            aiOfflineStatusText.text = KocretOnnxStemSplitter.downloadedModelsSummary(this)
+        }
+    }
+
+    private fun showImportLocalOnnxDialog() {
+        val specs = KocretOnnxStemSplitter.ALL_MODELS
+        val labels = specs.map { "${it.stemLabel} — ${it.fileName}" }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Pilih Slot Model .ONNX Lokal")
+            .setItems(labels) { _, which ->
+                pendingImportOnnxSpec = specs[which]
+                pickLocalOnnxModel.launch(arrayOf("*/*"))
+            }
+            .setNegativeButton("Batal", null)
+            .show()
+    }
+
+    private fun startOfflineStemSplitFlow(fourStem: Boolean) {
+        val ram = KocretOnnxStemSplitter.checkRam(this)
+        if (!ram.isRecommended) {
+            AlertDialog.Builder(this)
+                .setTitle("Peringatan Pengaman RAM")
+                .setMessage(
+                    String.format(
+                        "HP ini terdeteksi memiliki RAM %.1f GB (tersedia %.1f GB). " +
+                        "Split Offline AI ONNX membutuhkan RAM minimal 6 GB agar hasil bersih tanpa force close.\n\n" +
+                        "Saran: gunakan tombol OBRA AI GPU / AudioCleaner AI / Vocuno AI di bawah, atau split di HP teman band lalu muat file WAV stem-nya di sini.",
+                        ram.totalGb, ram.availGb
+                    )
+                )
+                .setPositiveButton("Pakai AI GPU Online") { _, _ ->
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://obra.ai")))
+                }
+                .setNeutralButton("Tetap Coba") { _, _ ->
+                    proceedOfflineSplitSourceChoice(fourStem)
+                }
+                .setNegativeButton("Batal", null)
+                .show()
+        } else {
+            proceedOfflineSplitSourceChoice(fourStem)
+        }
+    }
+
+    private fun proceedOfflineSplitSourceChoice(fourStem: Boolean) {
+        val needed = if (fourStem) KocretOnnxStemSplitter.ALL_MODELS else listOf(KocretOnnxStemSplitter.MODEL_VOCALS)
+        val missing = needed.filter { !KocretOnnxStemSplitter.isModelReady(this, it) }
+        if (missing.isNotEmpty()) {
+            val totalMb = missing.sumOf { it.approxMb }
+            val names = missing.joinToString("\n") { "• ${it.displayName} (~${it.approxMb} MB)" }
+            AlertDialog.Builder(this)
+                .setTitle("Unduh Model AI Sekali (~$totalMb MB)")
+                .setMessage("Model AI MDX-Net ONNX perlu diunduh sekali ke penyimpanan HP agar bisa split 100% offline tanpa bocoran:\n\n$names\n\nLanjut unduh sekarang?")
+                .setPositiveButton("Unduh Sekarang") { _, _ ->
+                    downloadMissingModelsThenSplit(missing, fourStem)
+                }
+                .setNegativeButton("Batal", null)
+                .show()
+        } else {
+            chooseAudioSourceForOfflineSplit(fourStem)
+        }
+    }
+
+    private fun downloadMissingModelsThenSplit(missing: List<KocretOnnxStemSplitter.ModelSpec>, fourStem: Boolean) {
+        val cancelFlag = AtomicBoolean(false)
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(18), dp(14), dp(18), dp(8)) }
+        val statusTv = TextView(this).apply { text = "Menyiapkan unduhan model AI..."; textSize = 12f }
+        val progBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100; progress = 0 }
+        box.addView(statusTv)
+        box.addView(progBar)
+
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("Unduh Model AI ONNX")
+            .setView(box)
+            .setCancelable(false)
+            .setNegativeButton("Batal") { _, _ -> cancelFlag.set(true) }
+            .create()
+        dlg.show()
+
+        Thread {
+            var allOk = true
+            for ((idx, spec) in missing.withIndex()) {
+                if (cancelFlag.get()) { allOk = false; break }
+                val ok = KocretOnnxStemSplitter.downloadModel(this, spec, cancelFlag) { pct, msg ->
+                    runOnUiThread {
+                        progBar.progress = pct
+                        statusTv.text = "[${idx + 1}/${missing.size}] $msg"
+                    }
+                }
+                if (!ok) { allOk = false; break }
+            }
+            runOnUiThread {
+                dlg.dismiss()
+                refreshOfflineAiStatus()
+                if (allOk) {
+                    setStatus("Model AI ONNX siap offline!")
+                    chooseAudioSourceForOfflineSplit(fourStem)
+                } else if (cancelFlag.get()) {
+                    setStatus("Unduhan model AI dibatalkan.")
+                } else {
+                    setStatus("Unduhan model AI gagal. Cek koneksi internet atau gunakan tombol 'Import .ONNX'.")
+                }
+            }
+        }.start()
+    }
+
+    private fun chooseAudioSourceForOfflineSplit(fourStem: Boolean) {
+        val selTr = engine.currentSong.tracks.getOrNull(timelineView.selectedTrackIndex)
+        if (selTr?.pcmStereo != null) {
+            AlertDialog.Builder(this)
+                .setTitle(if (fourStem) "Split Offline 4-Stem" else "Split Offline 2-Stem")
+                .setItems(arrayOf(
+                    "Split Track Aktif: ${selTr.name}",
+                    "Pilih File Audio (MP3/WAV/M4A) dari HP..."
+                )) { _, which ->
+                    if (which == 0) {
+                        runOfflineSplitFromPcm(selTr.name, selTr.pcmStereo!!, fourStem)
+                    } else {
+                        pendingOfflineFourStem = fourStem
+                        pickOfflineSplitAudio.launch(arrayOf("audio/*"))
+                    }
+                }
+                .setNegativeButton("Batal", null)
+                .show()
+        } else {
+            pendingOfflineFourStem = fourStem
+            pickOfflineSplitAudio.launch(arrayOf("audio/*"))
+        }
+    }
+
+    private fun runOfflineSplitFromUri(uri: Uri, displayName: String, fourStem: Boolean) {
+        val cancelFlag = AtomicBoolean(false)
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(18), dp(14), dp(18), dp(8)) }
+        val statusTv = TextView(this).apply { text = "Mendekode audio '$displayName'..."; textSize = 12f }
+        val progBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100; progress = 5 }
+        box.addView(statusTv)
+        box.addView(progBar)
+
+        val dlg = AlertDialog.Builder(this)
+            .setTitle(if (fourStem) "AI Split Offline 4-Stem" else "AI Split Offline 2-Stem")
+            .setView(box)
+            .setCancelable(false)
+            .setNegativeButton("Batal") { _, _ -> cancelFlag.set(true) }
+            .create()
+        dlg.show()
+
+        Thread {
+            try {
+                val pcm = engine.decodeAudioUriToStereoFloat(uri)
+                if (pcm == null || pcm.isEmpty()) {
+                    runOnUiThread {
+                        dlg.dismiss()
+                        setStatus("Gagal membaca file audio '$displayName'.")
+                    }
+                    return@Thread
+                }
+                val stems = KocretOnnxStemSplitter.splitAudioOffline(
+                    context = this,
+                    baseName = displayName.substringBeforeLast('.'),
+                    mixStereo = pcm,
+                    fourStem = fourStem,
+                    cancelFlag = cancelFlag
+                ) { pct, msg ->
+                    runOnUiThread {
+                        progBar.progress = pct
+                        statusTv.text = msg
+                    }
+                }
+                runOnUiThread {
+                    dlg.dismiss()
+                    if (!cancelFlag.get() && stems.isNotEmpty()) {
+                        for (st in stems) {
+                            engine.addAudioTrackFromPcm(st.name, st.pcmStereo, st.wavFile.absolutePath, st.color)
+                        }
+                        timelineView.requestLayout()
+                        timelineView.invalidate()
+                        rebuildMixerUI()
+                        selectTab(1)
+                        setStatus("Split offline berhasil! ${stems.size} stem masuk ke Arrange & tersimpan di folder stems.")
+                    } else if (cancelFlag.get()) {
+                        setStatus("Split offline dibatalkan.")
+                    }
+                }
+            } catch (oom: OutOfMemoryError) {
+                System.gc()
+                runOnUiThread {
+                    dlg.dismiss()
+                    setStatus("Memori HP penuh saat split offline. Gunakan AI GPU Online di tab AI & I/O.")
+                }
+            } catch (e: Throwable) {
+                runOnUiThread {
+                    dlg.dismiss()
+                    setStatus("Split offline gagal: ${e.message ?: "error"}")
+                }
+            }
+        }.start()
+    }
+
+    private fun runOfflineSplitFromPcm(baseName: String, pcm: FloatArray, fourStem: Boolean) {
+        val cancelFlag = AtomicBoolean(false)
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(18), dp(14), dp(18), dp(8)) }
+        val statusTv = TextView(this).apply { text = "Memulai pemisahan AI untuk '$baseName'..."; textSize = 12f }
+        val progBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100; progress = 2 }
+        box.addView(statusTv)
+        box.addView(progBar)
+
+        val dlg = AlertDialog.Builder(this)
+            .setTitle(if (fourStem) "AI Split Offline 4-Stem" else "AI Split Offline 2-Stem")
+            .setView(box)
+            .setCancelable(false)
+            .setNegativeButton("Batal") { _, _ -> cancelFlag.set(true) }
+            .create()
+        dlg.show()
+
+        Thread {
+            try {
+                val stems = KocretOnnxStemSplitter.splitAudioOffline(
+                    context = this,
+                    baseName = baseName,
+                    mixStereo = pcm,
+                    fourStem = fourStem,
+                    cancelFlag = cancelFlag
+                ) { pct, msg ->
+                    runOnUiThread {
+                        progBar.progress = pct
+                        statusTv.text = msg
+                    }
+                }
+                runOnUiThread {
+                    dlg.dismiss()
+                    if (!cancelFlag.get() && stems.isNotEmpty()) {
+                        for (st in stems) {
+                            engine.addAudioTrackFromPcm(st.name, st.pcmStereo, st.wavFile.absolutePath, st.color)
+                        }
+                        timelineView.requestLayout()
+                        timelineView.invalidate()
+                        rebuildMixerUI()
+                        selectTab(1)
+                        setStatus("Split offline selesai! ${stems.size} stem masuk ke Arrange.")
+                    } else if (cancelFlag.get()) {
+                        setStatus("Split offline dibatalkan.")
+                    }
+                }
+            } catch (oom: OutOfMemoryError) {
+                System.gc()
+                runOnUiThread {
+                    dlg.dismiss()
+                    setStatus("Memori HP penuh saat split offline. Gunakan AI GPU Online di tab AI & I/O.")
+                }
+            } catch (e: Throwable) {
+                runOnUiThread {
+                    dlg.dismiss()
+                    setStatus("Split offline gagal: ${e.message ?: "error"}")
+                }
+            }
+        }.start()
+    }
+
+    private fun showQuickAddMarkerAtPlayheadDialog() {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(10), dp(16), dp(6))
+        }
+        val nameInput = EditText(this).apply {
+            hint = "Nama Marker (mis: Intro, Reff, Interlude)"
+            setText("Part ${engine.currentSong.sections.size + 1}")
+        }
+        val isCueCb = CheckBox(this).apply {
+            text = "Jadikan Voice Cue saja (bukan Part)"
+            isChecked = false
+        }
+        box.addView(nameInput)
+        box.addView(isCueCb)
+        val curSec = engine.playheadSec
+        AlertDialog.Builder(this)
+            .setTitle(String.format("Tambah Marker di %.1fs", curSec))
+            .setView(box)
+            .setPositiveButton("Tambah") { _, _ ->
+                val nm = nameInput.text.toString().trim().ifEmpty { "Marker" }
+                val cueOnly = isCueCb.isChecked
+                val col = if (cueOnly) Color.rgb(168, 85, 247) else KocretPalette.sectionColor(engine.currentSong.sections.size)
+                engine.currentSong.sections.add(KocretSection(nm, curSec, 1, cueOnly, col))
+                engine.currentSong.sections.sortBy { it.startSec }
+                refreshSectionsUI()
+                timelineView.invalidate()
+                setStatus("Marker '$nm' ditambahkan di ${String.format("%.1f", curSec)}s.")
+            }
+            .setNegativeButton("Batal", null)
+            .show()
     }
 
     private fun showTrackFxDialog(trackIdx: Int) {
