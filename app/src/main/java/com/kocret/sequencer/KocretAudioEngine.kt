@@ -186,7 +186,7 @@ class KocretAudioEngine(private val context: Context) {
 
     private fun initVoiceCueTts() {
         try {
-            tts = TextToSpeech(appContext) { status ->
+            tts = TextToSpeech(context) { status ->
                 if (status == TextToSpeech.SUCCESS) {
                     tts?.language = Locale.US
                     tts?.setSpeechRate(1.18f)

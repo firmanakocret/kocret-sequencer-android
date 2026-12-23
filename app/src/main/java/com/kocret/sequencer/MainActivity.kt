@@ -857,7 +857,7 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
         }
         card.addView(TextView(this).apply { text = title.take(12); setTextColor(accent); textSize = 11f; typeface = Typeface.DEFAULT_BOLD })
         card.addView(TextView(this).apply { text = extraInfo; setTextColor(Color.rgb(148, 163, 184)); textSize = 9.5f })
-        card.addView(makeSmallSlider("Vol", volPct, 120, onVol))
+        card.addView(makeSmallSlider("Vol", volPct, 120, { "$it%" }, onVol))
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(4), 0, 0) }
         if (onMute != null) {
             row.addView(makePill("M", if (muted) Color.rgb(185, 28, 28) else Color.rgb(34, 40, 56), Color.rgb(100, 116, 139), Color.WHITE, 10.5f, onMute).apply {
