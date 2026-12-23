@@ -39,6 +39,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import java.io.File
+import java.util.UUID
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -77,9 +78,12 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
     private lateinit var performLyricsText: TextView
     private var performFontSizeSp = 17f
 
-    // Tab 1: Arrange
+    // Tab 1: Arrange (Full DAW Waveform Editing)
     private lateinit var timelineView: KocretTimelineView
     private lateinit var snapBtn: TextView
+    private var copiedClip: KocretClip? = null
+    private val clipUndoStack = ArrayDeque<Pair<String, List<KocretClip>>>()
+    private val clipRedoStack = ArrayDeque<Pair<String, List<KocretClip>>>()
 
     // Tab 2: Mixer & FX
     private lateinit var mixerChannelsContainer: LinearLayout
@@ -490,6 +494,13 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
         }
     }
 
+    private fun makeFlexSpacer(minWidthDp: Int = 8): View {
+        return View(this).apply {
+            minimumWidth = dp(minWidthDp)
+            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+        }
+    }
+
     private fun buildTopBar(): View {
         val scroll = HorizontalScrollView(this).apply {
             setBackgroundColor(Color.rgb(18, 21, 30))
@@ -551,22 +562,23 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
             setTextColor(Color.rgb(203, 213, 225))
             textSize = 11f
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(0, 0, dp(8), 0)
+            setPadding(dp(2), 0, dp(8), 0)
         }
         bar.addView(songInfoBadge)
+        bar.addView(makeFlexSpacer(10))
 
         val tabNames = listOf("Perform", "Arrange", "Mixer & FX", "Chords", "Groove MIDI", "AI & I/O")
         for (i in tabNames.indices) {
             val idx = i
             val b = makePill(tabNames[i]) { selectTab(idx) }.apply {
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(28)).apply { marginEnd = dp(4) }
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(28)).apply { marginEnd = dp(6) }
             }
             tabButtons.add(b)
             bar.addView(b)
         }
 
         bar.addView(makePill("?") { showShortcutsDialog() }.apply {
-            layoutParams = LinearLayout.LayoutParams(dp(28), dp(28)).apply { marginEnd = dp(4) }
+            layoutParams = LinearLayout.LayoutParams(dp(28), dp(28)).apply { marginEnd = dp(6) }
         })
 
         bar.addView(makePill("PANIC", Color.rgb(153, 27, 27), Color.rgb(248, 113, 113), Color.WHITE) {
@@ -660,23 +672,33 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
 
         fun addBtn(label: String, bg: Int = Color.rgb(34, 40, 56), border: Int = Color.rgb(66, 78, 108), action: () -> Unit): TextView {
             val b = makePill(label, bg, border, Color.WHITE, 10.5f, action)
-            b.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(28)).apply { marginEnd = dp(4) }
+            b.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(28)).apply { marginEnd = dp(6) }
             tb.addView(b)
             return b
         }
 
         addBtn("+ Audio/Stem", Color.rgb(22, 101, 52), Color.rgb(74, 222, 128)) { pickAudioTrack.launch(arrayOf("audio/*")) }
-        addBtn("Split") {
+        addBtn("Split", Color.rgb(78, 52, 18), Color.rgb(245, 174, 52)) {
             val tr = engine.currentSong.tracks.getOrNull(timelineView.selectedTrackIndex)
-            if (tr != null && engine.splitTrackAtPlayhead(tr)) {
-                timelineView.invalidate()
-                setStatus("Waveform '${tr.name}' di-split di ${String.format("%.1f", engine.playheadSec)}s.")
+            if (tr != null) {
+                pushClipUndo(tr)
+                if (engine.splitTrackAtPlayhead(tr)) {
+                    timelineView.selectedClipId = tr.clips.lastOrNull()?.clipId
+                    timelineView.invalidate()
+                    setStatus("Waveform '${tr.name}' di-split di ${String.format("%.1f", engine.playheadSec)}s.")
+                } else {
+                    setStatus("Posisikan playhead di tengah clip '${tr.name}' dulu untuk Split.")
+                }
             }
         }
+        addBtn("Copy Clip", Color.rgb(30, 58, 138), Color.rgb(96, 165, 250)) { copySelectedWaveformClip() }
+        addBtn("Paste Clip", Color.rgb(22, 82, 68), Color.rgb(52, 211, 153)) { pasteWaveformClipAtPlayhead() }
+        addBtn("Dup Clip") { duplicateSelectedWaveformClip() }
         addBtn("Del Clip", Color.rgb(110, 38, 38), Color.rgb(248, 113, 113)) {
             val tr = engine.currentSong.tracks.getOrNull(timelineView.selectedTrackIndex)
             val cid = timelineView.selectedClipId
             if (tr != null && cid != null) {
+                pushClipUndo(tr)
                 if (tr.clips.removeAll { it.clipId == cid }) {
                     timelineView.selectedClipId = tr.clips.firstOrNull()?.clipId
                     timelineView.invalidate()
@@ -686,14 +708,14 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
                 setStatus("Ketuk dulu salah satu clip waveform yang ingin dihapus.")
             }
         }
-        addBtn("Duplicate") {
+        addBtn("Undo") { undoWaveformEdit() }
+        addBtn("Redo") { redoWaveformEdit() }
+        addBtn("Warp / Edit", Color.rgb(46, 41, 87), Color.rgb(148, 107, 242)) { showEditTrackClipDialog() }
+        addBtn("Dup Track") {
             val tr = engine.currentSong.tracks.getOrNull(timelineView.selectedTrackIndex)
             if (tr != null) { engine.duplicateTrack(tr); timelineView.requestLayout(); timelineView.invalidate(); rebuildMixerUI() }
         }
-        addBtn("Warp / Edit", Color.rgb(30, 58, 138), Color.rgb(96, 165, 250)) {
-            showEditTrackClipDialog()
-        }
-        addBtn("Delete Track", Color.rgb(127, 29, 29), Color.rgb(248, 113, 113)) {
+        addBtn("Del Track", Color.rgb(127, 29, 29), Color.rgb(248, 113, 113)) {
             val idx = timelineView.selectedTrackIndex
             if (idx in engine.currentSong.tracks.indices) {
                 engine.currentSong.tracks.removeAt(idx)
@@ -708,6 +730,7 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
             snapBtn.text = "Snap: ${timelineView.snapMode.label}"
         }
         addBtn("+ Part") { onAddSection() }
+        tb.addView(makeFlexSpacer(8))
         addBtn("Zoom -") { timelineView.zoomPxPerSec = max(6f, timelineView.zoomPxPerSec / 1.3f); timelineView.requestLayout(); timelineView.invalidate() }
         addBtn("Zoom +") { timelineView.zoomPxPerSec = kotlin.math.min(120f, timelineView.zoomPxPerSec * 1.3f); timelineView.requestLayout(); timelineView.invalidate() }
 
@@ -1496,18 +1519,20 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
         for (i in KocretPalette.grooveKeys.indices) {
             val key = KocretPalette.grooveKeys[i]
             val title = KocretPalette.grooveTitles[i]
-            val b = makePill(title, textSizeSp = 9.5f) { triggerGrooveKey(key, title) }.apply {
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(26)).apply { marginEnd = dp(4) }
+            val b = makePill(title, textSizeSp = 10f) { triggerGrooveKey(key, title) }.apply {
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(26)).apply { marginEnd = dp(6) }
             }
             grooveDockButtons.add(b)
             row.addView(b)
         }
 
-        row.addView(makePill("+ Kit WAV", Color.rgb(22, 101, 52), Color.rgb(74, 222, 128), Color.WHITE, 9.5f) {
-            pickCustomKitWav.launch(arrayOf("audio/*"))
-        }.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(26)).apply { marginStart = dp(4); marginEnd = dp(4) } })
+        row.addView(makeFlexSpacer(10))
 
-        val dockSynthBtn = makePill("+ Synth Kit ▾", Color.rgb(30, 58, 138), Color.rgb(96, 165, 250), Color.WHITE, 9.5f).apply {
+        row.addView(makePill("+ Kit WAV", Color.rgb(22, 101, 52), Color.rgb(74, 222, 128), Color.WHITE, 10f) {
+            pickCustomKitWav.launch(arrayOf("audio/*"))
+        }.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(26)).apply { marginEnd = dp(6) } })
+
+        val dockSynthBtn = makePill("+ Synth Kit ▾", Color.rgb(30, 58, 138), Color.rgb(96, 165, 250), Color.WHITE, 10f).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(26))
         }
         dockSynthBtn.setOnClickListener { showSynthKitMenu(it) }
@@ -1541,22 +1566,30 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(6), dp(4), dp(6), dp(4))
+            setPadding(dp(8), dp(5), dp(10), dp(4))
         }
+
+        row.addView(makePill("⏮", Color.rgb(34, 40, 56), Color.rgb(96, 118, 160), Color.WHITE, 12f) {
+            engine.seekToSec(0.0)
+            refreshTransport()
+            onPlayheadUpdate(0.0, engine.isPlaying)
+            timelineView.invalidate()
+            setStatus("Kembali ke awal lagu (00:00.0 | B1.1).")
+        }.apply { layoutParams = LinearLayout.LayoutParams(dp(36), dp(30)).apply { marginEnd = dp(6) } })
 
         playBtn = makePill("▶ Play", Color.rgb(22, 101, 52), Color.rgb(74, 222, 128)) {
             engine.togglePlay(); refreshTransport()
-        }.apply { layoutParams = LinearLayout.LayoutParams(dp(66), dp(30)).apply { marginEnd = dp(4) } }
+        }.apply { layoutParams = LinearLayout.LayoutParams(dp(68), dp(30)).apply { marginEnd = dp(6) } }
         row.addView(playBtn)
 
         row.addView(makePill("■ Stop") {
             engine.stopAndRewind(); refreshTransport()
-        }.apply { layoutParams = LinearLayout.LayoutParams(dp(58), dp(30)).apply { marginEnd = dp(4) } })
+        }.apply { layoutParams = LinearLayout.LayoutParams(dp(58), dp(30)).apply { marginEnd = dp(6) } })
 
         recBtn = makePill("● Rec", Color.rgb(90, 22, 22), Color.rgb(248, 113, 113)) {
             if (engine.isRecording) engine.stopRecording() else requestMicAndRecord()
             refreshTransport()
-        }.apply { layoutParams = LinearLayout.LayoutParams(dp(56), dp(30)).apply { marginEnd = dp(6) } }
+        }.apply { layoutParams = LinearLayout.LayoutParams(dp(58), dp(30)).apply { marginEnd = dp(10) } }
         row.addView(recBtn)
 
         timeReadout = TextView(this).apply {
@@ -1564,28 +1597,28 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
             setTextColor(Color.rgb(125, 211, 252))
             textSize = 11.5f
             typeface = Typeface.MONOSPACE
-            setPadding(dp(4), 0, dp(8), 0)
+            setPadding(dp(4), 0, dp(10), 0)
         }
         row.addView(timeReadout)
 
         clickBtn = makePill("Click: ON") { engine.clickEnabled = !engine.clickEnabled; refreshTransport() }.apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30)).apply { marginEnd = dp(4) }
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30)).apply { marginEnd = dp(6) }
         }
         row.addView(clickBtn)
 
         grooveBtn = makePill("Groove: OFF") { engine.toggleGroove(); refreshTransport() }.apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30)).apply { marginEnd = dp(4) }
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30)).apply { marginEnd = dp(6) }
         }
         row.addView(grooveBtn)
 
         loopBtn = makePill("Loop: OFF") { engine.loopEnabled = !engine.loopEnabled; refreshTransport() }.apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30)).apply { marginEnd = dp(6) }
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30)).apply { marginEnd = dp(10) }
         }
         row.addView(loopBtn)
 
         row.addView(makePill("-") {
             engine.currentSong.bpm = max(40.0, engine.currentSong.bpm - 1.0); refreshTransport()
-        }.apply { layoutParams = LinearLayout.LayoutParams(dp(28), dp(28)).apply { marginEnd = dp(2) } })
+        }.apply { layoutParams = LinearLayout.LayoutParams(dp(28), dp(28)).apply { marginEnd = dp(4) } })
 
         bpmText = TextView(this).apply {
             text = "120 BPM"
@@ -1599,19 +1632,21 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
 
         row.addView(makePill("+") {
             engine.currentSong.bpm = kotlin.math.min(260.0, engine.currentSong.bpm + 1.0); refreshTransport()
-        }.apply { layoutParams = LinearLayout.LayoutParams(dp(28), dp(28)).apply { marginEnd = dp(4) } })
+        }.apply { layoutParams = LinearLayout.LayoutParams(dp(28), dp(28)).apply { marginEnd = dp(6) } })
 
         row.addView(makePill("Tap") { onTapTempo() }.apply {
-            layoutParams = LinearLayout.LayoutParams(dp(42), dp(28)).apply { marginEnd = dp(6) }
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(28)).apply { marginEnd = dp(8) }
         })
 
+        row.addView(makeFlexSpacer(12))
+
         routingBtn = makePill(engine.splitRouting.label) { cycleRouting() }.apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(28)).apply { marginEnd = dp(6) }
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(28)).apply { marginEnd = dp(8) }
         }
         row.addView(routingBtn)
 
         vuMeter = KocretVuMeterView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(84), dp(24))
+            layoutParams = LinearLayout.LayoutParams(dp(116), dp(26))
         }
         row.addView(vuMeter)
 
@@ -2117,6 +2152,117 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
             engine.currentSong.bpm = bpm.roundToInt().toDouble()
             refreshTransport()
         }
+    }
+
+    private fun pushClipUndo(tr: KocretTrack) {
+        val snap = tr.clips.map { it.copy() }
+        clipUndoStack.addLast(tr.trackId to snap)
+        if (clipUndoStack.size > 30) clipUndoStack.removeFirst()
+        clipRedoStack.clear()
+    }
+
+    private fun snapPlayheadForPaste(): Double {
+        val song = engine.currentSong
+        val raw = engine.playheadSec
+        val beatSec = 60.0 / max(40.0, song.bpm)
+        val barSec = beatSec * max(1, song.meter)
+        return when (timelineView.snapMode) {
+            SnapMode.BAR -> max(0.0, song.beat1Sec + ((raw - song.beat1Sec) / barSec).roundToInt() * barSec)
+            SnapMode.BEAT -> max(0.0, song.beat1Sec + ((raw - song.beat1Sec) / beatSec).roundToInt() * beatSec)
+            SnapMode.FREE -> max(0.0, raw)
+        }
+    }
+
+    private fun copySelectedWaveformClip() {
+        val tr = engine.currentSong.tracks.getOrNull(timelineView.selectedTrackIndex)
+        val cl = tr?.clips?.firstOrNull { it.clipId == timelineView.selectedClipId } ?: tr?.clips?.firstOrNull()
+        if (cl == null) {
+            setStatus("Ketuk dulu clip waveform yang ingin disalin.")
+            return
+        }
+        copiedClip = cl.copy()
+        setStatus("Clip '${cl.name}' (${String.format("%.1f", cl.clipDurationSec)}s) disalin — arahkan playhead ke bar tujuan lalu tekan 'Paste Clip'.")
+    }
+
+    private fun pasteWaveformClipAtPlayhead() {
+        val srcClip = copiedClip
+        if (srcClip == null) {
+            setStatus("Belum ada clip yang disalin. Pilih clip lalu tekan 'Copy Clip' dulu.")
+            return
+        }
+        val tr = engine.currentSong.tracks.getOrNull(timelineView.selectedTrackIndex)
+        if (tr == null) {
+            setStatus("Pilih track tujuan dulu di tab Arrange.")
+            return
+        }
+        pushClipUndo(tr)
+        val destSec = snapPlayheadForPaste()
+        val pasted = srcClip.copy(
+            clipId = UUID.randomUUID().toString(),
+            startOffsetSec = destSec
+        )
+        tr.clips.add(pasted)
+        tr.clips.sortBy { it.startOffsetSec }
+        timelineView.selectedClipId = pasted.clipId
+        val endSec = pasted.startOffsetSec + pasted.clipDurationSec
+        if (endSec + 10.0 > engine.currentSong.durationSec) engine.currentSong.durationSec = endSec + 10.0
+        timelineView.requestLayout()
+        timelineView.invalidate()
+        setStatus("Clip '${pasted.name}' di-paste ke ${String.format("%.1f", destSec)}s pada track '${tr.name}'.")
+    }
+
+    private fun duplicateSelectedWaveformClip() {
+        val tr = engine.currentSong.tracks.getOrNull(timelineView.selectedTrackIndex)
+        val cl = tr?.clips?.firstOrNull { it.clipId == timelineView.selectedClipId } ?: tr?.clips?.firstOrNull()
+        if (tr == null || cl == null) {
+            setStatus("Ketuk dulu clip waveform yang ingin diduplikasi.")
+            return
+        }
+        pushClipUndo(tr)
+        val dup = cl.copy(
+            clipId = UUID.randomUUID().toString(),
+            startOffsetSec = cl.startOffsetSec + cl.clipDurationSec
+        )
+        tr.clips.add(dup)
+        tr.clips.sortBy { it.startOffsetSec }
+        timelineView.selectedClipId = dup.clipId
+        val endSec = dup.startOffsetSec + dup.clipDurationSec
+        if (endSec + 10.0 > engine.currentSong.durationSec) engine.currentSong.durationSec = endSec + 10.0
+        timelineView.requestLayout()
+        timelineView.invalidate()
+        setStatus("Clip '${dup.name}' diduplikasi langsung di ${String.format("%.1f", dup.startOffsetSec)}s.")
+    }
+
+    private fun undoWaveformEdit() {
+        if (clipUndoStack.isEmpty()) {
+            setStatus("Tidak ada riwayat edit waveform untuk di-Undo.")
+            return
+        }
+        val (tid, prevClips) = clipUndoStack.removeLast()
+        val tr = engine.currentSong.tracks.firstOrNull { it.trackId == tid } ?: return
+        clipRedoStack.addLast(tid to tr.clips.map { it.copy() })
+        tr.clips.clear()
+        tr.clips.addAll(prevClips.map { it.copy() })
+        timelineView.selectedClipId = tr.clips.firstOrNull()?.clipId
+        timelineView.requestLayout()
+        timelineView.invalidate()
+        setStatus("Undo edit waveform pada '${tr.name}'.")
+    }
+
+    private fun redoWaveformEdit() {
+        if (clipRedoStack.isEmpty()) {
+            setStatus("Tidak ada riwayat edit waveform untuk di-Redo.")
+            return
+        }
+        val (tid, nextClips) = clipRedoStack.removeLast()
+        val tr = engine.currentSong.tracks.firstOrNull { it.trackId == tid } ?: return
+        clipUndoStack.addLast(tid to tr.clips.map { it.copy() })
+        tr.clips.clear()
+        tr.clips.addAll(nextClips.map { it.copy() })
+        timelineView.selectedClipId = tr.clips.firstOrNull()?.clipId
+        timelineView.requestLayout()
+        timelineView.invalidate()
+        setStatus("Redo edit waveform pada '${tr.name}'.")
     }
 
     private fun showEditTrackClipDialog() {
