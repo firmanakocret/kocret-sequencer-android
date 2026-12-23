@@ -2065,8 +2065,7 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
                         String.format("[%02d:%04.1f] %s", mins, rem, ts.second)
                     } else line
                 }
-                song.lyricsText = outLines.joinToString("
-")
+                song.lyricsText = outLines.joinToString("\n")
                 refreshChordsUI()
                 refreshSectionsUI()
                 timelineView.invalidate()
