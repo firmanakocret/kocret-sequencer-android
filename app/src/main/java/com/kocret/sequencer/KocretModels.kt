@@ -247,8 +247,8 @@ object KocretPalette {
     )
 
     val grooveTitles = listOf(
-        "INTRO [A]", "VAR A [S]", "VAR B [D]", "VAR C [F]", "VAR D [G]",
-        "FILL 1 [H]", "FILL 2 [J]", "FILL 3 [K]", "FILL 4 [L]", "BREAK [;]", "ENDING [']"
+        "INTRO", "VAR A", "VAR B", "VAR C", "VAR D",
+        "FILL 1", "FILL 2", "FILL 3", "FILL 4", "BREAK", "ENDING"
     )
 
     val grooveShortTitles = listOf(

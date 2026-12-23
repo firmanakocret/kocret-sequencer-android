@@ -7,6 +7,7 @@ import android.graphics.Paint
 import android.graphics.RectF
 import android.os.SystemClock
 import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.View
 import kotlin.math.abs
 import kotlin.math.floor
@@ -51,6 +52,15 @@ class KocretPatternGridView(context: Context) : View(context) {
     private val flashUntilByLane = HashMap<String, Long>()
     private var lastPressedMidiNote = -1
     private var lastPressedMidiUntil = 0L
+
+    private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+        override fun onScale(detector: ScaleGestureDetector): Boolean {
+            stepZoom = (stepZoom * detector.scaleFactor).coerceIn(0.6f, 2.6f)
+            requestLayout()
+            invalidate()
+            return true
+        }
+    })
 
     fun flashLaneId(laneId: String?, midiNote: Int, velocity: Int) {
         val now = SystemClock.uptimeMillis()
@@ -245,6 +255,14 @@ class KocretPatternGridView(context: Context) : View(context) {
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        scaleDetector.onTouchEvent(event)
+        if (scaleDetector.isInProgress || event.pointerCount > 1) {
+            parent?.requestDisallowInterceptTouchEvent(true)
+            dragLaneId = null
+            dragStep = -1
+            reorderFromRow = -1
+            return true
+        }
         val eng = engine ?: return false
         val pat = activePattern() ?: return false
         val x = event.x
@@ -411,17 +429,41 @@ class KocretTimelineView(context: Context) : View(context) {
     var snapMode: SnapMode = SnapMode.BAR
     var zoomPxPerSec: Float = 24f
     var selectedTrackIndex: Int = 0
+    var selectedClipId: String? = null
     var onSeek: ((Double) -> Unit)? = null
     var onTrackSelected: ((Int) -> Unit)? = null
+    var onClipModified: ((String) -> Unit)? = null
 
     private val density = resources.displayMetrics.density
     private val rulerH = 26f * density
-    private val trackH = 54f * density
+    private val trackH = 58f * density
     private val headerW = 112f * density
+    private val handleHitPx = 18f * density
 
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val rectF = RectF()
+
+    // Interactive waveform clip editing state
+    // 0 = none, 1 = move clip, 2 = trim left edge, 3 = trim right edge, 4 = scrub ruler
+    private var dragMode = 0
+    private var dragTrackIdx = -1
+    private var dragClip: KocretClip? = null
+    private var dragStartX = 0f
+    private var dragOrigStartOffset = 0.0
+    private var dragOrigTrimStart = 0.0
+    private var dragOrigClipDur = 0.0
+    private var dragDidMove = false
+
+    private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+        override fun onScale(detector: ScaleGestureDetector): Boolean {
+            zoomPxPerSec = (zoomPxPerSec * detector.scaleFactor).coerceIn(6f, 120f)
+            requestLayout()
+            invalidate()
+            return true
+        }
+    })
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val song = engine?.currentSong
@@ -436,6 +478,17 @@ class KocretTimelineView(context: Context) : View(context) {
     private fun pxPerSec(): Float = zoomPxPerSec * density * 0.5f
     private fun xForSec(sec: Double): Float = headerW + (sec * pxPerSec()).toFloat()
     private fun secForX(x: Float): Double = max(0.0, ((x - headerW) / pxPerSec()).toDouble())
+
+    private fun snapSec(rawSec: Double): Double {
+        val song = engine?.currentSong ?: return max(0.0, rawSec)
+        val beatSec = 60.0 / max(40.0, song.bpm)
+        val barSec = beatSec * max(1, song.meter)
+        return when (snapMode) {
+            SnapMode.BAR -> max(0.0, song.beat1Sec + ((rawSec - song.beat1Sec) / barSec).roundToInt() * barSec)
+            SnapMode.BEAT -> max(0.0, song.beat1Sec + ((rawSec - song.beat1Sec) / beatSec).roundToInt() * beatSec)
+            SnapMode.FREE -> max(0.0, rawSec)
+        }
+    }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
@@ -453,10 +506,12 @@ class KocretTimelineView(context: Context) : View(context) {
         var barIdx = 0
         var t = song.beat1Sec
         textPaint.textSize = 9f * density
+        textPaint.isFakeBoldText = false
         while (t < song.durationSec) {
             val x = xForSec(t)
             if (x > width) break
             paint.color = Color.rgb(38, 45, 62)
+            paint.strokeWidth = 1f * density
             canvas.drawLine(x, rulerH, x, height.toFloat(), paint)
             textPaint.color = Color.rgb(155, 168, 192)
             canvas.drawText("B${barIdx + 1}", x + 3f * density, rulerH * 0.7f, textPaint)
@@ -470,15 +525,17 @@ class KocretTimelineView(context: Context) : View(context) {
             canvas.drawRect(xForSec(eng.loopStartSec), 0f, xForSec(eng.loopEndSec), rulerH, paint)
         }
 
-        // Sections
+        // Sections & Voice Cues on ruler
         for (sec in song.sections) {
             val sx = xForSec(sec.startSec)
             paint.color = sec.color
-            rectF.set(sx, 2f * density, sx + 74f * density, rulerH - 2f * density)
+            val tagW = if (sec.isCueOnly) 66f * density else 74f * density
+            rectF.set(sx, 2f * density, sx + tagW, rulerH - 2f * density)
             canvas.drawRoundRect(rectF, 4f * density, 4f * density, paint)
             textPaint.color = Color.BLACK
             textPaint.isFakeBoldText = true
-            canvas.drawText(sec.name.take(10), sx + 5f * density, rulerH * 0.68f, textPaint)
+            val lbl = if (sec.isCueOnly) "CUE:${sec.name.take(7)}" else sec.name.take(10)
+            canvas.drawText(lbl, sx + 5f * density, rulerH * 0.68f, textPaint)
         }
 
         // Audio tracks
@@ -493,6 +550,11 @@ class KocretTimelineView(context: Context) : View(context) {
                 val y = rulerH + i * trackH
                 val selected = (i == selectedTrackIndex)
 
+                // Track lane separator
+                paint.color = Color.rgb(26, 31, 44)
+                paint.strokeWidth = 1f * density
+                canvas.drawLine(0f, y + trackH - 1f, width.toFloat(), y + trackH - 1f, paint)
+
                 // Track header
                 paint.color = if (selected) Color.rgb(42, 52, 74) else Color.rgb(24, 28, 38)
                 canvas.drawRect(0f, y, headerW - 2f * density, y + trackH - 2f, paint)
@@ -503,37 +565,66 @@ class KocretTimelineView(context: Context) : View(context) {
                 textPaint.isFakeBoldText = true
                 canvas.drawText(tr.name.take(13), 8f * density, y + 20f * density, textPaint)
                 textPaint.color = Color.rgb(160, 175, 195)
-                textPaint.textSize = 9f * density
+                textPaint.textSize = 8.8f * density
+                textPaint.isFakeBoldText = false
                 val tag = buildString {
                     if (tr.muted) append("M ")
                     if (tr.solo) append("S ")
-                    if (tr.warpEnabled) append("WARP")
+                    if (tr.warpEnabled) append("WARP ")
+                    if (abs(tr.pitchSemitones) > 0.05f) append(String.format("%+.0fst", tr.pitchSemitones))
                 }.ifBlank { "${(tr.volume * 100).toInt()}%" }
-                canvas.drawText(tag, 8f * density, y + 38f * density, textPaint)
+                canvas.drawText(tag.trim(), 8f * density, y + 38f * density, textPaint)
 
-                // Clips & waveform
+                // Clips & accurately sliced waveform peaks
                 for (cl in tr.clips) {
                     val x0 = xForSec(cl.startOffsetSec)
-                    val x1 = xForSec(cl.startOffsetSec + cl.clipDurationSec)
-                    paint.color = Color.argb(60, Color.red(tr.color), Color.green(tr.color), Color.blue(tr.color))
-                    rectF.set(x0, y + 4f * density, max(x0 + 12f, x1), y + trackH - 6f * density)
+                    val x1 = max(x0 + 18f * density, xForSec(cl.startOffsetSec + cl.clipDurationSec))
+                    val isClipSel = (cl.clipId == selectedClipId)
+                    paint.color = Color.argb(if (isClipSel) 95 else 58, Color.red(tr.color), Color.green(tr.color), Color.blue(tr.color))
+                    rectF.set(x0, y + 4f * density, x1, y + trackH - 6f * density)
                     canvas.drawRoundRect(rectF, 5f * density, 5f * density, paint)
 
-                    // Waveform peaks
+                    // Waveform peaks sliced strictly to [trimStartSec .. trimStartSec + clipDurationSec]
                     val peaks = tr.peaks
-                    if (peaks.isNotEmpty() && x1 > x0 + 4f) {
+                    val srcDur = max(0.01, tr.durationSec)
+                    if (peaks.isNotEmpty() && rectF.width() > 6f) {
                         paint.color = tr.color
+                        paint.strokeWidth = 1.2f * density
                         val midY = (rectF.top + rectF.bottom) * 0.5f
-                        val halfH = (rectF.bottom - rectF.top) * 0.44f
+                        val halfH = (rectF.bottom - rectF.top) * 0.42f
                         val w = rectF.width()
-                        val stepPx = max(2f, w / peaks.size)
-                        for (pi in peaks.indices) {
-                            val px = rectF.left + (pi.toFloat() / peaks.size) * w
-                            if (px > rectF.right) break
+                        val startFrac = (cl.trimStartSec / srcDur).coerceIn(0.0, 1.0)
+                        val endFrac = ((cl.trimStartSec + cl.clipDurationSec) / srcDur).coerceIn(startFrac, 1.0)
+                        val pStart = (startFrac * (peaks.size - 1)).toInt().coerceIn(0, peaks.size - 1)
+                        val pEnd = (endFrac * (peaks.size - 1)).toInt().coerceIn(pStart, peaks.size - 1)
+                        val span = max(1, pEnd - pStart)
+                        val samplesToDraw = min(span + 1, max(12, (w / (1.8f * density)).toInt()))
+                        for (k in 0 until samplesToDraw) {
+                            val frac = if (samplesToDraw <= 1) 0f else k.toFloat() / (samplesToDraw - 1)
+                            val pi = (pStart + (frac * span).toInt()).coerceIn(0, peaks.size - 1)
+                            val px = rectF.left + 2f * density + frac * max(1f, w - 4f * density)
                             val h = peaks[pi] * halfH
                             canvas.drawLine(px, midY - h, px, midY + h, paint)
                         }
                     }
+
+                    // Clip border & Left/Right trim handles when selected
+                    strokePaint.color = if (isClipSel) Color.rgb(255, 210, 64) else Color.argb(140, Color.red(tr.color), Color.green(tr.color), Color.blue(tr.color))
+                    strokePaint.strokeWidth = if (isClipSel) 2f * density else 1f * density
+                    canvas.drawRoundRect(rectF, 5f * density, 5f * density, strokePaint)
+
+                    if (isClipSel) {
+                        // Left & Right visible trim grip bars
+                        paint.color = Color.rgb(255, 210, 64)
+                        canvas.drawRect(rectF.left, rectF.top + 3f * density, rectF.left + 5f * density, rectF.bottom - 3f * density, paint)
+                        canvas.drawRect(rectF.right - 5f * density, rectF.top + 3f * density, rectF.right, rectF.bottom - 3f * density, paint)
+                    }
+
+                    // Clip name badge
+                    textPaint.color = if (isClipSel) Color.rgb(255, 240, 170) else Color.WHITE
+                    textPaint.textSize = 8.5f * density
+                    textPaint.isFakeBoldText = true
+                    canvas.drawText(cl.name.take(14), rectF.left + 7f * density, rectF.top + 11f * density, textPaint)
                 }
             }
         }
@@ -546,24 +637,149 @@ class KocretTimelineView(context: Context) : View(context) {
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        scaleDetector.onTouchEvent(event)
+        if (scaleDetector.isInProgress || event.pointerCount > 1) {
+            parent?.requestDisallowInterceptTouchEvent(true)
+            dragMode = 0
+            dragClip = null
+            return true
+        }
         val eng = engine ?: return false
+        val x = event.x
+        val y = event.y
+
         when (event.actionMasked) {
-            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> {
-                if (event.x < headerW && event.actionMasked == MotionEvent.ACTION_DOWN) {
-                    val idx = floor((event.y - rulerH) / trackH).toInt()
+            MotionEvent.ACTION_DOWN -> {
+                dragMode = 0
+                dragClip = null
+                dragTrackIdx = -1
+                dragDidMove = false
+                dragStartX = x
+
+                // 1. Track header tap -> select track
+                if (x < headerW) {
+                    val idx = floor((y - rulerH) / trackH).toInt()
                     if (idx in eng.currentSong.tracks.indices) {
                         selectedTrackIndex = idx
+                        selectedClipId = eng.currentSong.tracks[idx].clips.firstOrNull()?.clipId
                         onTrackSelected?.invoke(idx)
                         invalidate()
                     }
                     return true
                 }
-                if (event.x >= headerW) {
-                    val sec = secForX(event.x)
-                    onSeek?.invoke(sec)
+
+                // 2. Ruler tap -> scrub playhead
+                if (y < rulerH) {
+                    parent?.requestDisallowInterceptTouchEvent(true)
+                    dragMode = 4
+                    onSeek?.invoke(snapSec(secForX(x)))
                     invalidate()
                     return true
                 }
+
+                // 3. Track lane tap -> check clip hit (Left trim / Right trim / Move)
+                val tIdx = floor((y - rulerH) / trackH).toInt()
+                if (tIdx in eng.currentSong.tracks.indices) {
+                    selectedTrackIndex = tIdx
+                    onTrackSelected?.invoke(tIdx)
+                    val tr = eng.currentSong.tracks[tIdx]
+                    var hitClip: KocretClip? = null
+                    var hitMode = 0
+                    for (cl in tr.clips) {
+                        val x0 = xForSec(cl.startOffsetSec)
+                        val x1 = max(x0 + 18f * density, xForSec(cl.startOffsetSec + cl.clipDurationSec))
+                        if (x >= x0 - 6f * density && x <= x1 + 6f * density) {
+                            hitClip = cl
+                            hitMode = when {
+                                abs(x - x0) <= handleHitPx && (x1 - x0) >= handleHitPx * 2.2f -> 2 // trim left
+                                abs(x - x1) <= handleHitPx && (x1 - x0) >= handleHitPx * 2.2f -> 3 // trim right
+                                else -> 1 // move clip
+                            }
+                            break
+                        }
+                    }
+                    if (hitClip != null) {
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                        selectedClipId = hitClip.clipId
+                        dragClip = hitClip
+                        dragTrackIdx = tIdx
+                        dragMode = hitMode
+                        dragOrigStartOffset = hitClip.startOffsetSec
+                        dragOrigTrimStart = hitClip.trimStartSec
+                        dragOrigClipDur = hitClip.clipDurationSec
+                        invalidate()
+                        return true
+                    }
+                }
+
+                // 4. Empty lane tap -> seek playhead
+                onSeek?.invoke(snapSec(secForX(x)))
+                invalidate()
+                return true
+            }
+
+            MotionEvent.ACTION_MOVE -> {
+                if (dragMode == 4) {
+                    onSeek?.invoke(snapSec(secForX(x)))
+                    invalidate()
+                    return true
+                }
+                val cl = dragClip ?: return false
+                val tr = eng.currentSong.tracks.getOrNull(dragTrackIdx) ?: return false
+                val dxPx = x - dragStartX
+                if (abs(dxPx) > 4f * density) dragDidMove = true
+                if (!dragDidMove) return true
+
+                val dtSec = (dxPx / pxPerSec()).toDouble()
+                val minDur = 0.25
+                when (dragMode) {
+                    1 -> {
+                        // Move clip left/right with snap
+                        cl.startOffsetSec = snapSec(max(0.0, dragOrigStartOffset + dtSec))
+                    }
+                    2 -> {
+                        // Trim left edge (shifts startOffset + trimStart, reduces duration)
+                        val maxDelta = dragOrigClipDur - minDur
+                        val minDelta = -dragOrigTrimStart
+                        val clampedDt = dtSec.coerceIn(minDelta, maxDelta)
+                        val targetStart = snapSec(max(0.0, dragOrigStartOffset + clampedDt))
+                        val actualDt = (targetStart - dragOrigStartOffset).coerceIn(minDelta, maxDelta)
+                        cl.startOffsetSec = max(0.0, dragOrigStartOffset + actualDt)
+                        cl.trimStartSec = max(0.0, dragOrigTrimStart + actualDt)
+                        cl.clipDurationSec = max(minDur, dragOrigClipDur - actualDt)
+                    }
+                    3 -> {
+                        // Trim right edge (changes duration)
+                        val maxDur = max(minDur, tr.durationSec - cl.trimStartSec)
+                        val targetEnd = snapSec(max(cl.startOffsetSec + minDur, dragOrigStartOffset + dragOrigClipDur + dtSec))
+                        cl.clipDurationSec = (targetEnd - cl.startOffsetSec).coerceIn(minDur, maxDur)
+                    }
+                }
+                val endSec = cl.startOffsetSec + cl.clipDurationSec
+                if (endSec + 10.0 > eng.currentSong.durationSec) {
+                    eng.currentSong.durationSec = endSec + 10.0
+                }
+                invalidate()
+                return true
+            }
+
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                parent?.requestDisallowInterceptTouchEvent(false)
+                val cl = dragClip
+                if (cl != null && dragDidMove) {
+                    val msg = when (dragMode) {
+                        1 -> "Clip '${cl.name}' digeser ke ${String.format("%.1f", cl.startOffsetSec)}s."
+                        2 -> "Trim kiri '${cl.name}': mulai ${String.format("%.1f", cl.startOffsetSec)}s (durasi ${String.format("%.1f", cl.clipDurationSec)}s)."
+                        3 -> "Trim kanan '${cl.name}': durasi ${String.format("%.1f", cl.clipDurationSec)}s."
+                        else -> ""
+                    }
+                    if (msg.isNotEmpty()) onClipModified?.invoke(msg)
+                }
+                dragMode = 0
+                dragClip = null
+                dragTrackIdx = -1
+                dragDidMove = false
+                return true
             }
         }
         return super.onTouchEvent(event)

@@ -35,7 +35,11 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import java.io.File
+import java.util.UUID
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -74,18 +78,28 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
     private lateinit var performLyricsText: TextView
     private var performFontSizeSp = 17f
 
-    // Tab 1: Arrange
+    // Tab 1: Arrange (Full DAW Waveform Editing)
     private lateinit var timelineView: KocretTimelineView
     private lateinit var snapBtn: TextView
+    private var copiedClip: KocretClip? = null
+    private val clipUndoStack = ArrayDeque<Pair<String, List<KocretClip>>>()
+    private val clipRedoStack = ArrayDeque<Pair<String, List<KocretClip>>>()
 
     // Tab 2: Mixer & FX
     private lateinit var mixerChannelsContainer: LinearLayout
+    private lateinit var mixerModeBtn: TextView
     private var showingKitMixer = false
 
-    // Tab 3: Chords
+    // Tab 3: Chords & Lyrics + Section Markers (100% macOS Parity)
+    private lateinit var editTitleField: EditText
+    private lateinit var editArtistField: EditText
+    private lateinit var editKeyField: EditText
+    private lateinit var editMeterSpinner: Spinner
+    private lateinit var editBeat1Field: EditText
     private lateinit var chordsEditor: EditText
-    private lateinit var chordsPreview: TextView
     private lateinit var transposeBadge: TextView
+    private lateinit var sectionEditorContainer: LinearLayout
+    private var isUpdatingChordsFields = false
 
     // Tab 4: Groove MIDI
     private lateinit var patSelectSpinner: Spinner
@@ -107,6 +121,7 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
     private lateinit var ioRemoteUrlText: TextView
     private lateinit var ioMidiClockBtn: TextView
     private lateinit var ioCueBtn: TextView
+    private lateinit var ioCueLeadBtn: TextView
     private lateinit var ioRoutingText: TextView
 
     // Tap tempo timestamps
@@ -200,9 +215,36 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
         }
     }
 
+    private val pickImportLrc = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            try {
+                val txt = contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() } ?: ""
+                if (txt.isNotBlank()) {
+                    engine.currentSong.lyricsText = txt
+                    isUpdatingChordsFields = true
+                    chordsEditor.setText(txt)
+                    isUpdatingChordsFields = false
+                    autoSyncLyricsToMarkers()
+                    val name = queryDisplayName(uri) ?: "lirik.lrc"
+                    setStatus("Import LRC berhasil: $name")
+                } else {
+                    setStatus("File .lrc/.txt kosong atau tidak bisa dibaca.")
+                }
+            } catch (_: Throwable) {
+                setStatus("Gagal membaca file .lrc/.txt.")
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val lp = window.attributes
+            lp.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            window.attributes = lp
+        }
+        applyImmersiveFullscreen()
 
         engine = KocretAudioEngine(this)
         engine.listener = this
@@ -224,9 +266,21 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
         setContentView(buildRootLayout())
         autoLoadGrooveSession()
         midiManager.start()
-        selectTab(4)
+        selectTab(0)
         refreshAllUI()
         setStatus("Kocret Sequencer siap — 100% Native Android Audio & MIDI • Anti-Sleep Panggung Aktif.")
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) applyImmersiveFullscreen()
+    }
+
+    private fun applyImmersiveFullscreen() {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        controller.hide(WindowInsetsCompat.Type.systemBars())
     }
 
     override fun onPause() {
@@ -399,23 +453,74 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
         return root
     }
 
+    private fun makeCardBg(bgColor: Int = Color.rgb(20, 24, 34), borderColor: Int = Color.rgb(42, 52, 74)): GradientDrawable {
+        return GradientDrawable().apply {
+            setColor(bgColor)
+            cornerRadius = dp(8).toFloat()
+            setStroke(dp(1), borderColor)
+        }
+    }
+
+    private fun makeCompactSpinnerAdapter(items: List<String>): ArrayAdapter<String> {
+        return object : ArrayAdapter<String>(this, android.R.layout.simple_spinner_item, items) {
+            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val tv = (convertView as? TextView) ?: TextView(this@MainActivity)
+                tv.text = getItem(position) ?: ""
+                tv.setTextColor(Color.WHITE)
+                tv.textSize = 11f
+                tv.typeface = Typeface.DEFAULT_BOLD
+                tv.isSingleLine = true
+                tv.gravity = Gravity.CENTER_VERTICAL
+                tv.setPadding(dp(8), dp(2), dp(20), dp(2))
+                return tv
+            }
+            override fun getDropDownView(position: Int, convertView: View?, parent: ViewGroup): View {
+                val tv = (convertView as? TextView) ?: TextView(this@MainActivity)
+                tv.text = getItem(position) ?: ""
+                tv.setTextColor(Color.WHITE)
+                tv.setBackgroundColor(Color.rgb(24, 29, 42))
+                tv.textSize = 12f
+                tv.setPadding(dp(12), dp(10), dp(12), dp(10))
+                return tv
+            }
+        }
+    }
+
+    private fun styleCompactSpinner(sp: Spinner) {
+        sp.background = GradientDrawable().apply {
+            setColor(Color.rgb(30, 36, 50))
+            cornerRadius = dp(6).toFloat()
+            setStroke(dp(1), Color.rgb(72, 86, 118))
+        }
+    }
+
+    private fun makeFlexSpacer(minWidthDp: Int = 8): View {
+        return View(this).apply {
+            minimumWidth = dp(minWidthDp)
+            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+        }
+    }
+
     private fun buildTopBar(): View {
         val scroll = HorizontalScrollView(this).apply {
             setBackgroundColor(Color.rgb(18, 21, 30))
             isHorizontalScrollBarEnabled = false
+            isFillViewport = true
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
         }
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(6), dp(4), dp(6), dp(4))
+            setPadding(dp(8), dp(4), dp(8), dp(4))
         }
 
         val title = TextView(this).apply {
             text = "Kocret Sequencer"
             setTextColor(Color.rgb(255, 190, 64))
-            textSize = 13f
+            textSize = 12.5f
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(4), 0, dp(8), 0)
+            isSingleLine = true
+            setPadding(dp(2), 0, dp(6), 0)
         }
         bar.addView(title)
 
@@ -430,7 +535,9 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
         }.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(28)).apply { marginEnd = dp(4) } })
 
         songSpinner = Spinner(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(96), dp(28)).apply { marginEnd = dp(4) }
+            minimumWidth = dp(112)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(28)).apply { marginEnd = dp(4) }
+            styleCompactSpinner(this)
             onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
                 override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
                     if (pos != engine.activeSongIndex) {
@@ -455,22 +562,23 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
             setTextColor(Color.rgb(203, 213, 225))
             textSize = 11f
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(0, 0, dp(8), 0)
+            setPadding(dp(2), 0, dp(8), 0)
         }
         bar.addView(songInfoBadge)
+        bar.addView(makeFlexSpacer(10))
 
         val tabNames = listOf("Perform", "Arrange", "Mixer & FX", "Chords", "Groove MIDI", "AI & I/O")
         for (i in tabNames.indices) {
             val idx = i
             val b = makePill(tabNames[i]) { selectTab(idx) }.apply {
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(28)).apply { marginEnd = dp(4) }
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(28)).apply { marginEnd = dp(6) }
             }
             tabButtons.add(b)
             bar.addView(b)
         }
 
         bar.addView(makePill("?") { showShortcutsDialog() }.apply {
-            layoutParams = LinearLayout.LayoutParams(dp(28), dp(28)).apply { marginEnd = dp(4) }
+            layoutParams = LinearLayout.LayoutParams(dp(28), dp(28)).apply { marginEnd = dp(6) }
         })
 
         bar.addView(makePill("PANIC", Color.rgb(153, 27, 27), Color.rgb(248, 113, 113), Color.WHITE) {
@@ -493,7 +601,9 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
         // Left cockpit
         val left = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.46f).apply { marginEnd = dp(8) }
+            background = makeCardBg()
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.46f).apply { marginEnd = dp(6) }
         }
         performBigTime = TextView(this).apply {
             text = "00:00.0  |  B1.1"
@@ -523,8 +633,8 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
         // Right teleprompter
         val right = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.rgb(20, 24, 34))
-            setPadding(dp(10), dp(8), dp(10), dp(8))
+            background = makeCardBg()
+            setPadding(dp(10), dp(6), dp(10), dp(6))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.54f)
         }
         val lyrBar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
@@ -557,30 +667,60 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
     // ------------------------------------------------------------------------
     private fun buildArrangeTab(): View {
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val tbScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; setBackgroundColor(Color.rgb(22, 26, 37)) }
+        val tbScroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; isFillViewport = true; setBackgroundColor(Color.rgb(22, 26, 37)) }
         val tb = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(dp(6), dp(4), dp(6), dp(4)) }
 
         fun addBtn(label: String, bg: Int = Color.rgb(34, 40, 56), border: Int = Color.rgb(66, 78, 108), action: () -> Unit): TextView {
             val b = makePill(label, bg, border, Color.WHITE, 10.5f, action)
-            b.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(28)).apply { marginEnd = dp(4) }
+            b.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(28)).apply { marginEnd = dp(6) }
             tb.addView(b)
             return b
         }
 
         addBtn("+ Audio/Stem", Color.rgb(22, 101, 52), Color.rgb(74, 222, 128)) { pickAudioTrack.launch(arrayOf("audio/*")) }
-        addBtn("Split") {
+        addBtn("Split", Color.rgb(78, 52, 18), Color.rgb(245, 174, 52)) {
             val tr = engine.currentSong.tracks.getOrNull(timelineView.selectedTrackIndex)
-            if (tr != null && engine.splitTrackAtPlayhead(tr)) timelineView.invalidate()
+            if (tr != null) {
+                pushClipUndo(tr)
+                if (engine.splitTrackAtPlayhead(tr)) {
+                    timelineView.selectedClipId = tr.clips.lastOrNull()?.clipId
+                    timelineView.invalidate()
+                    setStatus("Waveform '${tr.name}' di-split di ${String.format("%.1f", engine.playheadSec)}s.")
+                } else {
+                    setStatus("Posisikan playhead di tengah clip '${tr.name}' dulu untuk Split.")
+                }
+            }
         }
-        addBtn("Duplicate") {
+        addBtn("Copy Clip", Color.rgb(30, 58, 138), Color.rgb(96, 165, 250)) { copySelectedWaveformClip() }
+        addBtn("Paste Clip", Color.rgb(22, 82, 68), Color.rgb(52, 211, 153)) { pasteWaveformClipAtPlayhead() }
+        addBtn("Dup Clip") { duplicateSelectedWaveformClip() }
+        addBtn("Del Clip", Color.rgb(110, 38, 38), Color.rgb(248, 113, 113)) {
+            val tr = engine.currentSong.tracks.getOrNull(timelineView.selectedTrackIndex)
+            val cid = timelineView.selectedClipId
+            if (tr != null && cid != null) {
+                pushClipUndo(tr)
+                if (tr.clips.removeAll { it.clipId == cid }) {
+                    timelineView.selectedClipId = tr.clips.firstOrNull()?.clipId
+                    timelineView.invalidate()
+                    setStatus("Clip terpilih dihapus dari '${tr.name}'.")
+                }
+            } else {
+                setStatus("Ketuk dulu salah satu clip waveform yang ingin dihapus.")
+            }
+        }
+        addBtn("Undo") { undoWaveformEdit() }
+        addBtn("Redo") { redoWaveformEdit() }
+        addBtn("Warp / Edit", Color.rgb(46, 41, 87), Color.rgb(148, 107, 242)) { showEditTrackClipDialog() }
+        addBtn("Dup Track") {
             val tr = engine.currentSong.tracks.getOrNull(timelineView.selectedTrackIndex)
             if (tr != null) { engine.duplicateTrack(tr); timelineView.requestLayout(); timelineView.invalidate(); rebuildMixerUI() }
         }
-        addBtn("Delete Track", Color.rgb(127, 29, 29), Color.rgb(248, 113, 113)) {
+        addBtn("Del Track", Color.rgb(127, 29, 29), Color.rgb(248, 113, 113)) {
             val idx = timelineView.selectedTrackIndex
             if (idx in engine.currentSong.tracks.indices) {
                 engine.currentSong.tracks.removeAt(idx)
                 timelineView.selectedTrackIndex = max(0, idx - 1)
+                timelineView.selectedClipId = engine.currentSong.tracks.getOrNull(timelineView.selectedTrackIndex)?.clips?.firstOrNull()?.clipId
                 timelineView.requestLayout(); timelineView.invalidate(); rebuildMixerUI()
             }
         }
@@ -589,14 +729,10 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
             timelineView.snapMode = vals[(timelineView.snapMode.ordinal + 1) % vals.size]
             snapBtn.text = "Snap: ${timelineView.snapMode.label}"
         }
-        addBtn("+ Part") {
-            val s = engine.currentSong
-            s.sections.add(KocretSection("Part ${s.sections.size + 1}", engine.playheadSec, 1, false, KocretPalette.sectionColors[s.sections.size % KocretPalette.sectionColors.size]))
-            s.sections.sortBy { it.startSec }
-            refreshAllUI()
-        }
-        addBtn("Zoom -") { timelineView.zoomPxPerSec = max(8f, timelineView.zoomPxPerSec / 1.3f); timelineView.requestLayout() }
-        addBtn("Zoom +") { timelineView.zoomPxPerSec = kotlin.math.min(90f, timelineView.zoomPxPerSec * 1.3f); timelineView.requestLayout() }
+        addBtn("+ Part") { onAddSection() }
+        tb.addView(makeFlexSpacer(8))
+        addBtn("Zoom -") { timelineView.zoomPxPerSec = max(6f, timelineView.zoomPxPerSec / 1.3f); timelineView.requestLayout(); timelineView.invalidate() }
+        addBtn("Zoom +") { timelineView.zoomPxPerSec = kotlin.math.min(120f, timelineView.zoomPxPerSec * 1.3f); timelineView.requestLayout(); timelineView.invalidate() }
 
         tbScroll.addView(tb)
         col.addView(tbScroll)
@@ -606,6 +742,7 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
         timelineView = KocretTimelineView(this).apply {
             engine = this@MainActivity.engine
             onSeek = { sec -> this@MainActivity.engine.seekToSec(sec); refreshTransport() }
+            onClipModified = { msg -> setStatus(msg) }
         }
         vScroll.addView(timelineView)
         hScroll.addView(vScroll)
@@ -619,12 +756,19 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
     private fun buildMixerTab(): View {
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(6), dp(4), dp(6), dp(4)) }
         val top = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        val modeBtn = makePill("Mode: Console Mixer") {
+        mixerModeBtn = makePill("Mode: Console Mixer") {
             showingKitMixer = !showingKitMixer
+            mixerModeBtn.text = if (showingKitMixer) "Mode: Groove Kit Mixer" else "Mode: Console Mixer"
+            stylePill(
+                mixerModeBtn,
+                if (showingKitMixer) Color.rgb(180, 83, 9) else Color.rgb(34, 40, 56),
+                if (showingKitMixer) Color.rgb(251, 191, 36) else Color.rgb(66, 78, 108),
+                Color.WHITE
+            )
             rebuildMixerUI()
         }
-        modeBtn.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(28)).apply { marginEnd = dp(6) }
-        top.addView(modeBtn)
+        mixerModeBtn.layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(28)).apply { marginEnd = dp(6) }
+        top.addView(mixerModeBtn)
 
         val limBtn = makePill("LIM", Color.rgb(22, 101, 52), Color.rgb(74, 222, 128)) {}
         limBtn.setOnClickListener {
@@ -701,10 +845,10 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
             layoutParams = LinearLayout.LayoutParams(dp(146), ViewGroup.LayoutParams.MATCH_PARENT).apply { marginEnd = dp(6) }
         }
         card.addView(TextView(this).apply { text = "GROOVE BUS"; setTextColor(Color.rgb(245, 158, 11)); textSize = 11f; typeface = Typeface.DEFAULT_BOLD })
-        card.addView(makeSmallSlider("Vol", (engine.grooveVolume * 100).toInt(), 120) { engine.grooveVolume = it / 100f })
-        card.addView(makeSmallSlider("EQ Low", (engine.grooveFX.eqLowDb + 12f).toInt(), 24) { engine.grooveFX.eqLowDb = it - 12f })
-        card.addView(makeSmallSlider("EQ Hi", (engine.grooveFX.eqHighDb + 12f).toInt(), 24) { engine.grooveFX.eqHighDb = it - 12f })
-        card.addView(makeSmallSlider("Delay", (engine.grooveFX.delayMix * 100).toInt(), 100) { engine.grooveFX.delayMix = it / 100f })
+        card.addView(makeSmallSlider("Vol", (engine.grooveVolume * 100).toInt(), 120, { "$it%" }) { engine.grooveVolume = it / 100f })
+        card.addView(makeSmallSlider("EQ Low", (engine.grooveFX.eqLowDb + 12f).toInt(), 24, { val d = it - 12; if (d > 0) "+${d}dB" else "${d}dB" }) { engine.grooveFX.eqLowDb = it - 12f })
+        card.addView(makeSmallSlider("EQ Hi", (engine.grooveFX.eqHighDb + 12f).toInt(), 24, { val d = it - 12; if (d > 0) "+${d}dB" else "${d}dB" }) { engine.grooveFX.eqHighDb = it - 12f })
+        card.addView(makeSmallSlider("Delay", (engine.grooveFX.delayMix * 100).toInt(), 100, { "$it%" }) { engine.grooveFX.delayMix = it / 100f })
 
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(4), 0, 0) }
         row.addView(makePill("M", if (engine.grooveMuted) Color.rgb(185, 28, 28) else Color.rgb(34, 40, 56), Color.rgb(100, 116, 139)) {
@@ -736,7 +880,7 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
         }
         card.addView(TextView(this).apply { text = title.take(12); setTextColor(accent); textSize = 11f; typeface = Typeface.DEFAULT_BOLD })
         card.addView(TextView(this).apply { text = extraInfo; setTextColor(Color.rgb(148, 163, 184)); textSize = 9.5f })
-        card.addView(makeSmallSlider("Vol", volPct, 120, onVol))
+        card.addView(makeSmallSlider("Vol", volPct, 120, { "$it%" }, onVol))
         val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(0, dp(4), 0, 0) }
         if (onMute != null) {
             row.addView(makePill("M", if (muted) Color.rgb(185, 28, 28) else Color.rgb(34, 40, 56), Color.rgb(100, 116, 139), Color.WHITE, 10.5f, onMute).apply {
@@ -752,15 +896,21 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
         return card
     }
 
-    private fun makeSmallSlider(label: String, cur: Int, maxVal: Int, onChange: (Int) -> Unit): View {
+    private fun makeSmallSlider(
+        label: String,
+        cur: Int,
+        maxVal: Int,
+        formatter: (Int) -> String = { "$it%" },
+        onChange: (Int) -> Unit
+    ): View {
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(3), 0, dp(2)) }
-        val tv = TextView(this).apply { text = "$label: $cur"; setTextColor(Color.rgb(203, 213, 225)); textSize = 9.5f }
+        val tv = TextView(this).apply { text = "$label: ${formatter(cur)}"; setTextColor(Color.rgb(203, 213, 225)); textSize = 9.5f }
         val sb = SeekBar(this).apply {
             max = maxVal
             progress = cur.coerceIn(0, maxVal)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
-                    tv.text = "$label: $p"
+                    tv.text = "$label: ${formatter(p)}"
                     if (fromUser) onChange(p)
                 }
                 override fun onStartTrackingTouch(s: SeekBar?) {}
@@ -773,71 +923,260 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
     }
 
     // ------------------------------------------------------------------------
-    // TAB 3: CHORDS & LYRICS
+    // TAB 3: CHORDS & LYRICS + SECTION MARKERS & VOICE CUES (100% macOS Parity)
     // ------------------------------------------------------------------------
-    private fun buildChordsTab(): View {
-        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(8), dp(6), dp(8), dp(6)) }
-        val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        bar.addView(makePill("Transpose -1") {
-            engine.currentSong.transposeSemitones--
-            refreshChordsUI()
-        }.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(28)).apply { marginEnd = dp(4) } })
-        transposeBadge = TextView(this).apply {
-            text = "Key: G (0)"
-            setTextColor(Color.rgb(255, 200, 64))
-            textSize = 12f
-            typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(6), 0, dp(6), 0)
+    private fun makeSmallDarkInput(hintTxt: String, widthDp: Int, inputTypeFlags: Int = InputType.TYPE_CLASS_TEXT): EditText {
+        return EditText(this).apply {
+            hint = hintTxt
+            setHintTextColor(Color.rgb(100, 116, 139))
+            setTextColor(Color.WHITE)
+            textSize = 11f
+            isSingleLine = true
+            inputType = inputTypeFlags
+            setPadding(dp(6), dp(2), dp(6), dp(2))
+            background = GradientDrawable().apply {
+                setColor(Color.rgb(14, 17, 25))
+                cornerRadius = dp(5).toFloat()
+                setStroke(dp(1), Color.rgb(58, 70, 98))
+            }
+            layoutParams = LinearLayout.LayoutParams(dp(widthDp), dp(26)).apply { marginEnd = dp(4) }
         }
-        bar.addView(transposeBadge)
-        bar.addView(makePill("Transpose +1") {
-            engine.currentSong.transposeSemitones++
-            refreshChordsUI()
-        }.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(28)).apply { marginEnd = dp(6) } })
-        bar.addView(makePill("Reset Key") {
-            engine.currentSong.transposeSemitones = 0
-            refreshChordsUI()
-        }.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(28)) })
-        col.addView(bar)
+    }
 
+    private fun buildChordsTab(): View {
         val split = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply { topMargin = dp(6) }
+            setPadding(dp(6), dp(5), dp(6), dp(5))
         }
-        chordsEditor = EditText(this).apply {
-            setBackgroundColor(Color.rgb(22, 26, 38))
-            setTextColor(Color.WHITE)
-            textSize = 13f
-            typeface = Typeface.MONOSPACE
-            gravity = Gravity.TOP or Gravity.START
-            setPadding(dp(8), dp(8), dp(8), dp(8))
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f).apply { marginEnd = dp(6) }
+
+        // LEFT CARD: Song Meta + Timing + Sync Tools + Lyrics & Chord Editor
+        val leftCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = makeCardBg()
+            setPadding(dp(7), dp(6), dp(7), dp(6))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.54f).apply { marginEnd = dp(6) }
+        }
+
+        val row1Scroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; isFillViewport = true }
+        val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        fun addLbl(parent: LinearLayout, txt: String) {
+            parent.addView(TextView(this).apply {
+                text = txt
+                setTextColor(Color.rgb(190, 204, 224))
+                textSize = 10.5f
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(0, 0, dp(3), 0)
+            })
+        }
+
+        addLbl(row1, "Judul:")
+        editTitleField = makeSmallDarkInput("Judul", 94).apply {
             addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a: Int) {}
                 override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) {}
                 override fun afterTextChanged(s: Editable?) {
-                    engine.currentSong.lyricsText = s?.toString() ?: ""
-                    val tr = KocretChordTransposer.transposeLyrics(engine.currentSong.lyricsText, engine.currentSong.transposeSemitones)
-                    chordsPreview.text = tr
-                    performLyricsText.text = tr
+                    if (isUpdatingChordsFields) return
+                    val v = s?.toString()?.trim().orEmpty()
+                    if (v.isNotEmpty()) {
+                        engine.currentSong.title = v
+                        updateSongHeaderBadgeOnly()
+                    }
                 }
             })
         }
-        val prevScroll = ScrollView(this).apply {
-            setBackgroundColor(Color.rgb(18, 22, 32))
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+        row1.addView(editTitleField)
+
+        addLbl(row1, "Artis:")
+        editArtistField = makeSmallDarkInput("Artis", 82).apply {
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a: Int) {}
+                override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) {}
+                override fun afterTextChanged(s: Editable?) {
+                    if (!isUpdatingChordsFields) engine.currentSong.artist = s?.toString() ?: ""
+                }
+            })
         }
-        chordsPreview = TextView(this).apply {
-            setTextColor(Color.rgb(254, 240, 138))
-            textSize = 14f
+        row1.addView(editArtistField)
+
+        addLbl(row1, "Nada:")
+        editKeyField = makeSmallDarkInput("G", 42).apply {
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a: Int) {}
+                override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) {}
+                override fun afterTextChanged(s: Editable?) {
+                    if (isUpdatingChordsFields) return
+                    val v = s?.toString()?.trim().orEmpty()
+                    if (v.isNotEmpty()) {
+                        engine.currentSong.keyName = v
+                        updateTransposeLabelAndTeleprompter()
+                        updateSongHeaderBadgeOnly()
+                    }
+                }
+            })
+        }
+        row1.addView(editKeyField)
+
+        row1.addView(makePill("-1", textSizeSp = 10f) {
+            engine.currentSong.transposeSemitones--
+            updateTransposeLabelAndTeleprompter()
+        }.apply { layoutParams = LinearLayout.LayoutParams(dp(30), dp(26)).apply { marginEnd = dp(3) } })
+
+        transposeBadge = TextView(this).apply {
+            text = "G (0)"
+            setTextColor(Color.rgb(255, 200, 64))
+            textSize = 10.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(2), 0, dp(4), 0)
+        }
+        row1.addView(transposeBadge)
+
+        row1.addView(makePill("+1", textSizeSp = 10f) {
+            engine.currentSong.transposeSemitones++
+            updateTransposeLabelAndTeleprompter()
+        }.apply { layoutParams = LinearLayout.LayoutParams(dp(30), dp(26)).apply { marginEnd = dp(3) } })
+
+        row1.addView(makePill("0", textSizeSp = 10f) {
+            engine.currentSong.transposeSemitones = 0
+            updateTransposeLabelAndTeleprompter()
+        }.apply { layoutParams = LinearLayout.LayoutParams(dp(26), dp(26)) })
+
+        row1Scroll.addView(row1)
+        leftCard.addView(row1Scroll)
+
+        // Row 2: Birama, Beat 1 (s), Set Beat 1, Auto-Sync Lirik, Import .LRC, Geser Offset
+        val row2Scroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            isFillViewport = true
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { topMargin = dp(4) }
+        }
+        val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+
+        addLbl(row2, "Birama:")
+        val meters = listOf("4/4", "3/4", "6/8")
+        editMeterSpinner = Spinner(this).apply {
+            adapter = makeCompactSpinnerAdapter(meters)
+            styleCompactSpinner(this)
+            layoutParams = LinearLayout.LayoutParams(dp(64), dp(26)).apply { marginEnd = dp(4) }
+            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
+                    if (isUpdatingChordsFields) return
+                    engine.currentSong.meter = when (pos) { 1 -> 3; 2 -> 6; else -> 4 }
+                    timelineView.invalidate()
+                }
+                override fun onNothingSelected(p: AdapterView<*>?) {}
+            }
+        }
+        row2.addView(editMeterSpinner)
+
+        addLbl(row2, "Beat 1 (s):")
+        editBeat1Field = makeSmallDarkInput("0.000", 54, InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL).apply {
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a: Int) {}
+                override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) {}
+                override fun afterTextChanged(s: Editable?) {
+                    if (isUpdatingChordsFields) return
+                    val v = s?.toString()?.toDoubleOrNull()
+                    if (v != null && v >= 0.0) {
+                        engine.currentSong.beat1Sec = v
+                        timelineView.invalidate()
+                    }
+                }
+            })
+        }
+        row2.addView(editBeat1Field)
+
+        row2.addView(makePill("Set Beat 1", Color.rgb(242, 143, 26), Color.rgb(255, 190, 64), Color.BLACK, 10f) {
+            engine.currentSong.beat1Sec = engine.playheadSec
+            isUpdatingChordsFields = true
+            editBeat1Field.setText(String.format("%.3f", engine.currentSong.beat1Sec))
+            isUpdatingChordsFields = false
+            timelineView.invalidate()
+            setStatus(String.format("Beat 1 disetel ke %.3f detik.", engine.currentSong.beat1Sec))
+        }.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(26)).apply { marginEnd = dp(4) } })
+
+        row2.addView(makePill("Auto-Sync Lirik", Color.rgb(26, 88, 66), Color.rgb(56, 224, 148), Color.rgb(204, 255, 230), 10f) {
+            autoSyncLyricsToMarkers()
+        }.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(26)).apply { marginEnd = dp(4) } })
+
+        row2.addView(makePill("Import .LRC", Color.rgb(30, 56, 92), Color.rgb(72, 168, 250), Color.rgb(192, 235, 255), 10f) {
+            pickImportLrc.launch(arrayOf("text/*", "*/*"))
+        }.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(26)).apply { marginEnd = dp(4) } })
+
+        row2.addView(makePill("Geser Offset", Color.rgb(76, 56, 26), Color.rgb(245, 174, 52), Color.rgb(255, 230, 174), 10f) {
+            showShiftAllMarkersOffsetDialog()
+        }.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(26)) })
+
+        row2Scroll.addView(row2)
+        leftCard.addView(row2Scroll)
+
+        leftCard.addView(TextView(this).apply {
+            text = "Tulis lirik & chord (pakai [Intro], [Verse 1], [Chorus], [Cue: Solo], dst agar otomatis sinkron di Perform):"
+            setTextColor(Color.rgb(128, 214, 255))
+            textSize = 9.5f
+            setPadding(0, dp(4), 0, dp(3))
+        })
+
+        chordsEditor = EditText(this).apply {
+            setBackgroundColor(Color.rgb(14, 17, 25))
+            setTextColor(Color.WHITE)
+            textSize = 12.5f
             typeface = Typeface.MONOSPACE
-            setPadding(dp(8), dp(8), dp(8), dp(8))
+            gravity = Gravity.TOP or Gravity.START
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a: Int) {}
+                override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) {}
+                override fun afterTextChanged(s: Editable?) {
+                    if (isUpdatingChordsFields) return
+                    engine.currentSong.lyricsText = s?.toString() ?: ""
+                    updateTransposeLabelAndTeleprompter()
+                }
+            })
         }
-        prevScroll.addView(chordsPreview)
-        split.addView(chordsEditor)
-        split.addView(prevScroll)
-        col.addView(split)
-        return col
+        leftCard.addView(chordsEditor)
+        split.addView(leftCard)
+
+        // RIGHT CARD: SECTION MARKERS & VOICE CUES (Exact macOS Parity!)
+        val rightCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = makeCardBg()
+            setPadding(dp(7), dp(6), dp(7), dp(6))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.46f)
+        }
+
+        val secHdr = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(5))
+        }
+        secHdr.addView(TextView(this).apply {
+            text = "SECTION MARKERS"
+            setTextColor(Color.rgb(255, 184, 64))
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        secHdr.addView(makePill("+ Part", Color.rgb(30, 62, 92), Color.rgb(64, 166, 242), Color.rgb(166, 230, 255), 10f) {
+            onAddSection()
+        }.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(26)).apply { marginEnd = dp(4) } })
+
+        val addCueBtn = makePill("+ Cue ▾", Color.rgb(78, 52, 18), Color.rgb(245, 174, 52), Color.rgb(255, 232, 168), 10f).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(26))
+        }
+        addCueBtn.setOnClickListener { showAddCuePresetMenu(it) }
+        secHdr.addView(addCueBtn)
+        rightCard.addView(secHdr)
+
+        val secScroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        sectionEditorContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        secScroll.addView(sectionEditorContainer)
+        rightCard.addView(secScroll)
+
+        split.addView(rightCard)
+        return split
     }
 
     // ------------------------------------------------------------------------
@@ -847,12 +1186,13 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
         val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
         // Row 1 toolbar
-        val r1Scroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; setBackgroundColor(Color.rgb(22, 26, 38)) }
+        val r1Scroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; isFillViewport = true; setBackgroundColor(Color.rgb(22, 26, 38)) }
         val r1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(6), dp(3), dp(6), dp(3)) }
 
         patSelectSpinner = Spinner(this).apply {
-            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, KocretPalette.grooveShortTitles)
-            layoutParams = LinearLayout.LayoutParams(dp(96), dp(28)).apply { marginEnd = dp(4) }
+            adapter = makeCompactSpinnerAdapter(KocretPalette.grooveShortTitles)
+            styleCompactSpinner(this)
+            layoutParams = LinearLayout.LayoutParams(dp(88), dp(26)).apply { marginEnd = dp(4) }
             onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
                 override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
                     val key = KocretPalette.grooveKeys.getOrElse(pos) { "varA" }
@@ -869,8 +1209,9 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
         r1.addView(patSelectSpinner)
 
         patLenSpinner = Spinner(this).apply {
-            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, listOf("1 Bar (16)", "2 Bar (32)", "4 Bar (64)"))
-            layoutParams = LinearLayout.LayoutParams(dp(106), dp(28)).apply { marginEnd = dp(4) }
+            adapter = makeCompactSpinnerAdapter(listOf("1 Bar (16)", "2 Bar (32)", "4 Bar (64)"))
+            styleCompactSpinner(this)
+            layoutParams = LinearLayout.LayoutParams(dp(96), dp(26)).apply { marginEnd = dp(4) }
             onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
                 override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
                     val steps = when (pos) { 1 -> 32; 2 -> 64; else -> 16 }
@@ -884,8 +1225,9 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
 
         val sabetKeys = listOf("C", "Cs", "D", "F", "G", "A", "B")
         sabetSpinner = Spinner(this).apply {
-            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, sabetKeys)
-            layoutParams = LinearLayout.LayoutParams(dp(66), dp(28)).apply { marginEnd = dp(4) }
+            adapter = makeCompactSpinnerAdapter(sabetKeys)
+            styleCompactSpinner(this)
+            layoutParams = LinearLayout.LayoutParams(dp(58), dp(26)).apply { marginEnd = dp(4) }
             onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
                 override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
                     engine.updateSabetKey(sabetKeys[pos])
@@ -916,7 +1258,7 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
         col.addView(r1Scroll)
 
         // Row 2 toolbar (Vel, Quant, Swing, Hum, Shift, Vel-/+, Undo, Redo, Delete All)
-        val r2Scroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; setBackgroundColor(Color.rgb(18, 22, 32)) }
+        val r2Scroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; isFillViewport = true; setBackgroundColor(Color.rgb(18, 22, 32)) }
         val r2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(6), dp(3), dp(6), dp(3)) }
 
         velLabel = TextView(this).apply { text = "Vel:112"; setTextColor(Color.rgb(255, 200, 64)); textSize = 10f; typeface = Typeface.DEFAULT_BOLD }
@@ -932,9 +1274,10 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
         })
 
         quantSpinner = Spinner(this).apply {
-            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, QuantizeMode.values().map { it.label })
+            adapter = makeCompactSpinnerAdapter(QuantizeMode.values().map { it.label })
+            styleCompactSpinner(this)
             setSelection(QuantizeMode.Q16.ordinal)
-            layoutParams = LinearLayout.LayoutParams(dp(72), dp(26)).apply { marginEnd = dp(3) }
+            layoutParams = LinearLayout.LayoutParams(dp(66), dp(26)).apply { marginEnd = dp(3) }
             onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
                 override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) { engine.quantizeMode = QuantizeMode.values()[pos] }
                 override fun onNothingSelected(p: AdapterView<*>?) {}
@@ -986,7 +1329,7 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
         col.addView(r2Scroll)
 
         // Row 3 toolbar (REC MIDI, Overdub/Replace, MIDI Learn, Reset, Synth Kit, Kit menu, Pattern menu, BLE MIDI, MIDI Status)
-        val r3Scroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; setBackgroundColor(Color.rgb(15, 18, 26)) }
+        val r3Scroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; isFillViewport = true; setBackgroundColor(Color.rgb(15, 18, 26)) }
         val r3 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(6), dp(3), dp(6), dp(3)) }
 
         recMidiBtn = makePill("REC MIDI: OFF") {
@@ -1063,20 +1406,27 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
             text = "Pisahkan Vocal, Drum, Bass & Instrumen cepat lewat cloud gratis, lalu muat hasilnya lewat '+ Audio/Stem' di tab Arrange."
             setTextColor(Color.rgb(180, 192, 215)); textSize = 11f; setPadding(0, dp(4), 0, dp(8))
         })
-        c1.addView(makePill("Buka VocalRemover AI", Color.rgb(30, 58, 138), Color.rgb(96, 165, 250)) {
+        c1.background = makeCardBg()
+        c1.addView(makePill("OBRA AI GPU — 4 & 6 Stem WAV", Color.rgb(30, 62, 92), Color.rgb(64, 166, 242)) {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://obra.ai")))
+        }.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(30)).apply { bottomMargin = dp(5) } })
+        c1.addView(makePill("AudioCleaner AI — 6 Stem Gratis", Color.rgb(46, 41, 87), Color.rgb(148, 107, 242)) {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://audiocleaner.ai/audio-splitter")))
+        }.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(30)).apply { bottomMargin = dp(5) } })
+        c1.addView(makePill("Vocuno AI — 4 Stem Cepat", Color.rgb(36, 66, 56), Color.rgb(64, 199, 140)) {
             startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://vocalremover.org/splitter-ai")))
-        }.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(32)).apply { bottomMargin = dp(6) } })
-        c1.addView(makePill("Muat Hasil Stem ke Arrange", Color.rgb(22, 101, 52), Color.rgb(74, 222, 128)) {
+        }.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(30)).apply { bottomMargin = dp(6) } })
+        c1.addView(makePill("Muat Hasil Stem ke Arrange", Color.rgb(242, 143, 26), Color.rgb(255, 190, 64), Color.BLACK) {
             selectTab(1); pickAudioTrack.launch(arrayOf("audio/*"))
         }.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(32)) })
         row.addView(c1)
 
-        // Card 2: Audio Routing & Cue
+        // Card 2: Audio Routing & Voice Cue
         val c2 = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.rgb(22, 26, 38)); setPadding(dp(10), dp(10), dp(10), dp(10))
+            orientation = LinearLayout.VERTICAL; background = makeCardBg(); setPadding(dp(10), dp(10), dp(10), dp(10))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8) }
         }
-        c2.addView(TextView(this).apply { text = "AUDIO ROUTING & PRE-CUE"; setTextColor(Color.rgb(56, 189, 248)); textSize = 12f; typeface = Typeface.DEFAULT_BOLD })
+        c2.addView(TextView(this).apply { text = "AUDIO ROUTING & VOICE CUE"; setTextColor(Color.rgb(56, 189, 248)); textSize = 12f; typeface = Typeface.DEFAULT_BOLD })
         ioRoutingText = TextView(this).apply {
             text = "Mode Output: ${engine.splitRouting.label}"
             setTextColor(Color.WHITE); textSize = 11.5f; setPadding(0, dp(6), 0, dp(6))
@@ -1084,18 +1434,30 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
         c2.addView(ioRoutingText)
         c2.addView(makePill("Ganti Routing (Stereo / Split L/R)") {
             cycleRouting()
-        }.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(32)).apply { bottomMargin = dp(6) } })
-        ioCueBtn = makePill("Pre-Cue Part: ON", Color.rgb(22, 101, 52), Color.rgb(74, 222, 128)) {
+        }.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(30)).apply { bottomMargin = dp(6) } })
+        ioCueBtn = makePill("Voice Cue: ON", Color.rgb(22, 101, 52), Color.rgb(74, 222, 128)) {
             engine.cueEnabled = !engine.cueEnabled
-            ioCueBtn.text = if (engine.cueEnabled) "Pre-Cue Part: ON" else "Pre-Cue Part: OFF"
+            ioCueBtn.text = if (engine.cueEnabled) "Voice Cue: ON" else "Voice Cue: OFF"
             stylePill(ioCueBtn, if (engine.cueEnabled) Color.rgb(22, 101, 52) else Color.rgb(34, 40, 56), if (engine.cueEnabled) Color.rgb(74, 222, 128) else Color.rgb(66, 78, 108), Color.WHITE)
-        }.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(32)) }
+        }.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(30)).apply { bottomMargin = dp(5) } }
         c2.addView(ioCueBtn)
+
+        val cueRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        ioCueLeadBtn = makePill("Pre-Cue: ${engine.cueLeadInBeats} Beat") {
+            engine.cueLeadInBeats = when (engine.cueLeadInBeats) { 1 -> 2; 2 -> 4; else -> 1 }
+            ioCueLeadBtn.text = "Pre-Cue: ${engine.cueLeadInBeats} Beat"
+            setStatus("Pre-Cue Voice diatur ke ${engine.cueLeadInBeats} beat sebelum Part/Cue.")
+        }.apply { layoutParams = LinearLayout.LayoutParams(0, dp(30), 1.1f).apply { marginEnd = dp(4) } }
+        cueRow.addView(ioCueLeadBtn)
+        cueRow.addView(makePill("Test Cue", Color.rgb(78, 52, 18), Color.rgb(245, 174, 52)) {
+            engine.testVoiceCue()
+        }.apply { layoutParams = LinearLayout.LayoutParams(0, dp(30), 0.9f) })
+        c2.addView(cueRow)
         row.addView(c2)
 
         // Card 3: USB/BLE MIDI & Remote Wi-Fi
         val c3 = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.rgb(22, 26, 38)); setPadding(dp(10), dp(10), dp(10), dp(10))
+            orientation = LinearLayout.VERTICAL; background = makeCardBg(); setPadding(dp(10), dp(10), dp(10), dp(10))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f)
         }
         c3.addView(TextView(this).apply { text = "USB/BLE MIDI & REMOTE WI-FI"; setTextColor(Color.rgb(74, 222, 128)); textSize = 12f; typeface = Typeface.DEFAULT_BOLD })
@@ -1139,6 +1501,7 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
         val scroll = HorizontalScrollView(this).apply {
             setBackgroundColor(Color.rgb(18, 21, 30))
             isHorizontalScrollBarEnabled = false
+            isFillViewport = true
         }
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1156,18 +1519,20 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
         for (i in KocretPalette.grooveKeys.indices) {
             val key = KocretPalette.grooveKeys[i]
             val title = KocretPalette.grooveTitles[i]
-            val b = makePill(title, textSizeSp = 9.5f) { triggerGrooveKey(key, title) }.apply {
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(26)).apply { marginEnd = dp(4) }
+            val b = makePill(title, textSizeSp = 10f) { triggerGrooveKey(key, title) }.apply {
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(26)).apply { marginEnd = dp(6) }
             }
             grooveDockButtons.add(b)
             row.addView(b)
         }
 
-        row.addView(makePill("+ Kit WAV", Color.rgb(22, 101, 52), Color.rgb(74, 222, 128), Color.WHITE, 9.5f) {
-            pickCustomKitWav.launch(arrayOf("audio/*"))
-        }.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(26)).apply { marginStart = dp(4); marginEnd = dp(4) } })
+        row.addView(makeFlexSpacer(10))
 
-        val dockSynthBtn = makePill("+ Synth Kit ▾", Color.rgb(30, 58, 138), Color.rgb(96, 165, 250), Color.WHITE, 9.5f).apply {
+        row.addView(makePill("+ Kit WAV", Color.rgb(22, 101, 52), Color.rgb(74, 222, 128), Color.WHITE, 10f) {
+            pickCustomKitWav.launch(arrayOf("audio/*"))
+        }.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(26)).apply { marginEnd = dp(6) } })
+
+        val dockSynthBtn = makePill("+ Synth Kit ▾", Color.rgb(30, 58, 138), Color.rgb(96, 165, 250), Color.WHITE, 10f).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(26))
         }
         dockSynthBtn.setOnClickListener { showSynthKitMenu(it) }
@@ -1181,6 +1546,7 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
         val scroll = HorizontalScrollView(this).apply {
             setBackgroundColor(Color.rgb(14, 17, 24))
             isHorizontalScrollBarEnabled = false
+            isFillViewport = true
         }
         sectionStripContainer = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1196,26 +1562,34 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.rgb(12, 14, 20))
         }
-        val scroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
+        val scroll = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; isFillViewport = true }
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(6), dp(4), dp(6), dp(4))
+            setPadding(dp(8), dp(5), dp(10), dp(4))
         }
+
+        row.addView(makePill("⏮", Color.rgb(34, 40, 56), Color.rgb(96, 118, 160), Color.WHITE, 12f) {
+            engine.seekToSec(0.0)
+            refreshTransport()
+            onPlayheadUpdate(0.0, engine.isPlaying)
+            timelineView.invalidate()
+            setStatus("Kembali ke awal lagu (00:00.0 | B1.1).")
+        }.apply { layoutParams = LinearLayout.LayoutParams(dp(36), dp(30)).apply { marginEnd = dp(6) } })
 
         playBtn = makePill("▶ Play", Color.rgb(22, 101, 52), Color.rgb(74, 222, 128)) {
             engine.togglePlay(); refreshTransport()
-        }.apply { layoutParams = LinearLayout.LayoutParams(dp(66), dp(30)).apply { marginEnd = dp(4) } }
+        }.apply { layoutParams = LinearLayout.LayoutParams(dp(68), dp(30)).apply { marginEnd = dp(6) } }
         row.addView(playBtn)
 
         row.addView(makePill("■ Stop") {
             engine.stopAndRewind(); refreshTransport()
-        }.apply { layoutParams = LinearLayout.LayoutParams(dp(58), dp(30)).apply { marginEnd = dp(4) } })
+        }.apply { layoutParams = LinearLayout.LayoutParams(dp(58), dp(30)).apply { marginEnd = dp(6) } })
 
         recBtn = makePill("● Rec", Color.rgb(90, 22, 22), Color.rgb(248, 113, 113)) {
             if (engine.isRecording) engine.stopRecording() else requestMicAndRecord()
             refreshTransport()
-        }.apply { layoutParams = LinearLayout.LayoutParams(dp(56), dp(30)).apply { marginEnd = dp(6) } }
+        }.apply { layoutParams = LinearLayout.LayoutParams(dp(58), dp(30)).apply { marginEnd = dp(10) } }
         row.addView(recBtn)
 
         timeReadout = TextView(this).apply {
@@ -1223,28 +1597,28 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
             setTextColor(Color.rgb(125, 211, 252))
             textSize = 11.5f
             typeface = Typeface.MONOSPACE
-            setPadding(dp(4), 0, dp(8), 0)
+            setPadding(dp(4), 0, dp(10), 0)
         }
         row.addView(timeReadout)
 
         clickBtn = makePill("Click: ON") { engine.clickEnabled = !engine.clickEnabled; refreshTransport() }.apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30)).apply { marginEnd = dp(4) }
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30)).apply { marginEnd = dp(6) }
         }
         row.addView(clickBtn)
 
         grooveBtn = makePill("Groove: OFF") { engine.toggleGroove(); refreshTransport() }.apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30)).apply { marginEnd = dp(4) }
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30)).apply { marginEnd = dp(6) }
         }
         row.addView(grooveBtn)
 
         loopBtn = makePill("Loop: OFF") { engine.loopEnabled = !engine.loopEnabled; refreshTransport() }.apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30)).apply { marginEnd = dp(6) }
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30)).apply { marginEnd = dp(10) }
         }
         row.addView(loopBtn)
 
         row.addView(makePill("-") {
             engine.currentSong.bpm = max(40.0, engine.currentSong.bpm - 1.0); refreshTransport()
-        }.apply { layoutParams = LinearLayout.LayoutParams(dp(28), dp(28)).apply { marginEnd = dp(2) } })
+        }.apply { layoutParams = LinearLayout.LayoutParams(dp(28), dp(28)).apply { marginEnd = dp(4) } })
 
         bpmText = TextView(this).apply {
             text = "120 BPM"
@@ -1258,19 +1632,21 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
 
         row.addView(makePill("+") {
             engine.currentSong.bpm = kotlin.math.min(260.0, engine.currentSong.bpm + 1.0); refreshTransport()
-        }.apply { layoutParams = LinearLayout.LayoutParams(dp(28), dp(28)).apply { marginEnd = dp(4) } })
+        }.apply { layoutParams = LinearLayout.LayoutParams(dp(28), dp(28)).apply { marginEnd = dp(6) } })
 
         row.addView(makePill("Tap") { onTapTempo() }.apply {
-            layoutParams = LinearLayout.LayoutParams(dp(42), dp(28)).apply { marginEnd = dp(6) }
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(28)).apply { marginEnd = dp(8) }
         })
 
+        row.addView(makeFlexSpacer(12))
+
         routingBtn = makePill(engine.splitRouting.label) { cycleRouting() }.apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(28)).apply { marginEnd = dp(6) }
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(28)).apply { marginEnd = dp(8) }
         }
         row.addView(routingBtn)
 
         vuMeter = KocretVuMeterView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(84), dp(24))
+            layoutParams = LinearLayout.LayoutParams(dp(116), dp(26))
         }
         row.addView(vuMeter)
 
@@ -1353,10 +1729,14 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
         }
     }
 
-    private fun refreshAllUI() {
+    private fun updateSongHeaderBadgeOnly() {
         val s = engine.currentSong
-        songInfoBadge.text = "[${engine.activeSongIndex + 1}/${engine.songs.size}] ${s.title} • ${s.keyName} • ${s.bpm.toInt()} BPM"
-        songSpinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, engine.songs.map { it.title })
+        songInfoBadge.text = "[${engine.activeSongIndex + 1}/${engine.songs.size}] ${s.keyName} • ${s.bpm.toInt()} BPM"
+    }
+
+    private fun refreshAllUI() {
+        updateSongHeaderBadgeOnly()
+        songSpinner.adapter = makeCompactSpinnerAdapter(engine.songs.map { it.title })
         songSpinner.setSelection(engine.activeSongIndex, false)
         refreshTransport()
         refreshSectionsUI()
@@ -1383,36 +1763,375 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
         bpmText.text = "${s.bpm.toInt()} BPM"
         routingBtn.text = engine.splitRouting.label
         if (::ioRoutingText.isInitialized) ioRoutingText.text = "Mode Output: ${engine.splitRouting.label}"
+        if (::ioCueLeadBtn.isInitialized) ioCueLeadBtn.text = "Pre-Cue: ${engine.cueLeadInBeats} Beat"
+        if (::ioCueBtn.isInitialized) {
+            ioCueBtn.text = if (engine.cueEnabled) "Voice Cue: ON" else "Voice Cue: OFF"
+            stylePill(ioCueBtn, if (engine.cueEnabled) Color.rgb(22, 101, 52) else Color.rgb(34, 40, 56), if (engine.cueEnabled) Color.rgb(74, 222, 128) else Color.rgb(66, 78, 108), Color.WHITE)
+        }
     }
 
     private fun refreshSectionsUI() {
         sectionStripContainer.removeAllViews()
         performPartsGrid.removeAllViews()
         val secs = engine.currentSong.sections
+        var partNum = 0
         for (i in secs.indices) {
             val sec = secs[i]
             val repTxt = if (sec.repeatCount == 0) "∞" else "${sec.repeatCount}x"
-            sectionStripContainer.addView(makePill("${sec.name} ${sec.startSec.toInt()}s ($repTxt)", sec.color, Color.WHITE, Color.BLACK, 10f) {
+            val stripLabel = if (sec.isCueOnly) "CUE: ${sec.name} ${String.format("%.1f", sec.startSec)}s" else "${sec.name} ${sec.startSec.toInt()}s ($repTxt)"
+            sectionStripContainer.addView(makePill(stripLabel, sec.color, Color.WHITE, Color.BLACK, 10f) {
                 engine.seekToSec(sec.startSec)
                 refreshTransport()
             }.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(24)).apply { marginEnd = dp(4) } })
 
-            performPartsGrid.addView(makePill("${i + 1}. ${sec.name}  •  ${sec.startSec.toInt()}s  [$repTxt]", sec.color, Color.WHITE, Color.BLACK, 12f) {
-                engine.seekToSec(sec.startSec)
-                performSectionTitle.text = "PART: ${sec.name.uppercase()}"
-            }.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(36)).apply { bottomMargin = dp(5) } })
+            if (!sec.isCueOnly) {
+                partNum++
+                performPartsGrid.addView(makePill("$partNum. ${sec.name}  •  ${sec.startSec.toInt()}s  [$repTxt]", sec.color, Color.WHITE, Color.BLACK, 12f) {
+                    engine.seekToSec(sec.startSec)
+                    performSectionTitle.text = "PART: ${sec.name.uppercase()}"
+                }.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(36)).apply { bottomMargin = dp(5) } })
+            }
         }
+        rebuildSectionEditorList()
+    }
+
+    private fun rebuildSectionEditorList() {
+        if (!::sectionEditorContainer.isInitialized) return
+        sectionEditorContainer.removeAllViews()
+        val secs = engine.currentSong.sections
+        for (i in secs.indices) {
+            val idx = i
+            val sec = secs[i]
+            val rowScroll = HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+                isFillViewport = true
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(4) }
+            }
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setBackgroundColor(Color.rgb(28, 33, 46))
+                setPadding(dp(4), dp(4), dp(4), dp(4))
+            }
+
+            // 1. Editable Section / Cue Name
+            val nameEd = makeSmallDarkInput("Part", 86).apply {
+                setText(sec.name)
+                if (sec.isCueOnly) setTextColor(Color.rgb(255, 200, 76))
+                addTextChangedListener(object : TextWatcher {
+                    override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a: Int) {}
+                    override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) {}
+                    override fun afterTextChanged(s: Editable?) {
+                        val v = s?.toString() ?: ""
+                        if (idx in engine.currentSong.sections.indices) {
+                            engine.currentSong.sections[idx].name = v
+                            timelineView.invalidate()
+                        }
+                    }
+                })
+            }
+            row.addView(nameEd)
+
+            // 2. Editable Start Time (sec)
+            val timeEd = makeSmallDarkInput("0.0", 48, InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL).apply {
+                setText(String.format("%.1f", sec.startSec))
+                addTextChangedListener(object : TextWatcher {
+                    override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a: Int) {}
+                    override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) {}
+                    override fun afterTextChanged(s: Editable?) {
+                        val v = s?.toString()?.toDoubleOrNull()
+                        if (v != null && v >= 0.0 && idx in engine.currentSong.sections.indices) {
+                            engine.currentSong.sections[idx].startSec = v
+                            timelineView.invalidate()
+                        }
+                    }
+                })
+            }
+            row.addView(timeEd)
+
+            // 3. Repeat Cycle (1x -> 2x -> 3x -> 4x -> ∞ -> 1x)
+            val repTxt = if (sec.repeatCount == 0) "∞" else "${sec.repeatCount}x"
+            val repBg = if (sec.repeatCount != 1) Color.rgb(61, 36, 108) else Color.rgb(36, 41, 56)
+            row.addView(makePill(repTxt, repBg, Color.rgb(148, 102, 242), Color.WHITE, 9.5f) {
+                onSectionCycleRepeat(idx)
+            }.apply { layoutParams = LinearLayout.LayoutParams(dp(32), dp(26)).apply { marginEnd = dp(3) } })
+
+            // 4. Set Now
+            row.addView(makePill("Now", Color.rgb(34, 40, 56), Color.rgb(80, 96, 128), Color.WHITE, 9.5f) {
+                if (idx in engine.currentSong.sections.indices) {
+                    engine.currentSong.sections[idx].startSec = (engine.playheadSec * 10.0).roundToInt() / 10.0
+                    refreshSectionsUI()
+                    timelineView.invalidate()
+                    setStatus("Waktu '${engine.currentSong.sections[idx].name}' disetel ke ${String.format("%.1f", engine.currentSong.sections[idx].startSec)}s.")
+                }
+            }.apply { layoutParams = LinearLayout.LayoutParams(dp(38), dp(26)).apply { marginEnd = dp(3) } })
+
+            // 5. Move Up ▲
+            row.addView(makePill("▲", textSizeSp = 9.5f) { onSectionMoveUp(idx) }.apply {
+                layoutParams = LinearLayout.LayoutParams(dp(24), dp(26)).apply { marginEnd = dp(2) }
+            })
+
+            // 6. Move Down ▼
+            row.addView(makePill("▼", textSizeSp = 9.5f) { onSectionMoveDown(idx) }.apply {
+                layoutParams = LinearLayout.LayoutParams(dp(24), dp(26)).apply { marginEnd = dp(2) }
+            })
+
+            // 7. Jump ▶
+            row.addView(makePill("▶", Color.rgb(22, 82, 52), Color.rgb(74, 222, 128), Color.WHITE, 9.5f) {
+                if (idx in engine.currentSong.sections.indices) {
+                    val target = engine.currentSong.sections[idx]
+                    engine.seekToSec(target.startSec)
+                    performSectionTitle.text = "PART: ${target.name.uppercase()}"
+                    refreshTransport()
+                }
+            }.apply { layoutParams = LinearLayout.LayoutParams(dp(24), dp(26)).apply { marginEnd = dp(2) } })
+
+            // 8. Remove ✕
+            row.addView(makePill("✕", Color.rgb(110, 26, 26), Color.rgb(248, 113, 113), Color.WHITE, 9.5f) {
+                if (idx in engine.currentSong.sections.indices) {
+                    engine.currentSong.sections.removeAt(idx)
+                    refreshSectionsUI()
+                    timelineView.invalidate()
+                }
+            }.apply { layoutParams = LinearLayout.LayoutParams(dp(24), dp(26)) })
+
+            rowScroll.addView(row)
+            sectionEditorContainer.addView(rowScroll)
+        }
+    }
+
+    private fun onAddSection() {
+        val song = engine.currentSong
+        val ph = engine.playheadSec
+        val start = if (ph < 0.05 && song.sections.isNotEmpty()) {
+            (song.sections.maxOfOrNull { it.startSec } ?: 0.0) + 16.0
+        } else {
+            (ph * 10.0).roundToInt() / 10.0
+        }
+        val color = KocretPalette.sectionColors[song.sections.size % KocretPalette.sectionColors.size]
+        song.sections.add(KocretSection("Part ${song.sections.size + 1}", start, 1, false, color))
+        song.sections.sortBy { it.startSec }
+        refreshSectionsUI()
+        timelineView.invalidate()
+        setStatus("Part baru ditambahkan di ${String.format("%.1f", start)}s.")
+    }
+
+    private fun addCueMarkerNamed(cueName: String) {
+        val trimmed = cueName.trim()
+        if (trimmed.isEmpty()) return
+        val song = engine.currentSong
+        val start = (engine.playheadSec * 10.0).roundToInt() / 10.0
+        song.sections.add(KocretSection(trimmed, start, 1, true, Color.rgb(245, 166, 40)))
+        song.sections.sortBy { it.startSec }
+        refreshSectionsUI()
+        timelineView.invalidate()
+        setStatus("Voice Cue '$trimmed' ditambahkan di ${String.format("%.1f", start)}s (bunyi ${engine.cueLeadInBeats} beat sebelumnya).")
+    }
+
+    private fun showAddCuePresetMenu(anchor: View) {
+        val builtIn = listOf(
+            "Drum In", "Intro", "All In", "Verse", "Pre-Chorus", "Chorus",
+            "Bridge", "Interlude", "Solo Guitar", "Solo Piano", "Solo Bass",
+            "Drum Fill", "Break", "Build Up", "Acapella", "Last Chorus", "Ending"
+        )
+        val prefs = getSharedPreferences("kocret_prefs", MODE_PRIVATE)
+        val customCsv = prefs.getString("custom_voice_cues", "") ?: ""
+        val customList = customCsv.split("|").map { it.trim() }.filter { it.isNotEmpty() }
+        val menu = PopupMenu(this, anchor)
+        var idCounter = 1
+        val itemMap = HashMap<Int, String>()
+        for (c in builtIn) {
+            menu.menu.add(0, idCounter, idCounter, c)
+            itemMap[idCounter++] = c
+        }
+        for (cc in customList) {
+            menu.menu.add(1, idCounter, idCounter, "★ $cc")
+            itemMap[idCounter++] = cc
+        }
+        val customId = idCounter
+        menu.menu.add(2, customId, customId, "Custom Cue...")
+        menu.setOnMenuItemClickListener { item ->
+            if (item.itemId == customId) {
+                val input = EditText(this).apply { hint = "Contoh: Solo Guitar" }
+                AlertDialog.Builder(this)
+                    .setTitle("Tambah Custom Voice Cue")
+                    .setMessage("Ketik aba-aba panggung bebas (misal: Solo Guitar, Drum In, All In, Break, Modulasi):")
+                    .setView(input)
+                    .setPositiveButton("Tambah") { _, _ ->
+                        val v = input.text.toString().trim()
+                        if (v.isNotEmpty()) {
+                            if (builtIn.none { it.equals(v, true) } && customList.none { it.equals(v, true) }) {
+                                val next = (customList + v).joinToString("|")
+                                prefs.edit().putString("custom_voice_cues", next).apply()
+                            }
+                            addCueMarkerNamed(v)
+                        }
+                    }
+                    .setNegativeButton("Batal", null)
+                    .show()
+            } else {
+                itemMap[item.itemId]?.let { addCueMarkerNamed(it) }
+            }
+            true
+        }
+        menu.show()
+    }
+
+    private fun onSectionCycleRepeat(idx: Int) {
+        val secs = engine.currentSong.sections
+        if (idx !in secs.indices) return
+        val sec = secs[idx]
+        sec.repeatCount = when (sec.repeatCount) {
+            1 -> 2
+            2 -> 3
+            3 -> 4
+            4 -> 0
+            else -> 1
+        }
+        refreshSectionsUI()
+        timelineView.invalidate()
+        val msg = when (sec.repeatCount) {
+            1 -> "Part '${sec.name}': Normal (1x, tidak diulang)."
+            0 -> "Part '${sec.name}': Loop Terus (∞) — ketuk badge ∞ lagi ke 1x kalau selesai!"
+            else -> "Part '${sec.name}': Diulang ${sec.repeatCount}x otomatis."
+        }
+        setStatus(msg)
+    }
+
+    private fun onSectionMoveUp(idx: Int) {
+        val secs = engine.currentSong.sections
+        if (idx <= 0 || idx >= secs.size) return
+        val tA = secs[idx - 1].startSec
+        val tB = secs[idx].startSec
+        val tmp = secs[idx - 1]
+        secs[idx - 1] = secs[idx]
+        secs[idx] = tmp
+        secs[idx - 1].startSec = tA
+        secs[idx].startSec = tB
+        refreshSectionsUI()
+        timelineView.invalidate()
+        setStatus("Part '${secs[idx - 1].name}' dipindah ke atas.")
+    }
+
+    private fun onSectionMoveDown(idx: Int) {
+        val secs = engine.currentSong.sections
+        if (idx < 0 || idx >= secs.size - 1) return
+        val tA = secs[idx].startSec
+        val tB = secs[idx + 1].startSec
+        val tmp = secs[idx]
+        secs[idx] = secs[idx + 1]
+        secs[idx + 1] = tmp
+        secs[idx].startSec = tA
+        secs[idx + 1].startSec = tB
+        refreshSectionsUI()
+        timelineView.invalidate()
+        setStatus("Part '${secs[idx + 1].name}' dipindah ke bawah.")
+    }
+
+    private fun parseTimestampLine(line: String): Pair<Double, String>? {
+        val m = Regex("^\\s*\\[(\\d{1,2}):(\\d{2}(?:\\.\\d+)?)\\]\\s*(.*)$").find(line) ?: return null
+        val mins = m.groupValues[1].toDoubleOrNull() ?: return null
+        val secs = m.groupValues[2].toDoubleOrNull() ?: return null
+        return (mins * 60.0 + secs) to m.groupValues[3]
+    }
+
+    private fun autoSyncLyricsToMarkers() {
+        val song = engine.currentSong
+        val raw = chordsEditor.text?.toString() ?: song.lyricsText
+        song.lyricsText = raw
+        val lines = raw.lines()
+        val found = ArrayList<KocretSection>()
+        var partCount = 0
+        var cueCount = 0
+        for (line in lines) {
+            val ts = parseTimestampLine(line)
+            val work = (ts?.second ?: line).trim()
+            if (work.startsWith("[") && work.endsWith("]") && work.length > 2) {
+                val inner = work.substring(1, work.length - 1).trim()
+                if (inner.isEmpty()) continue
+                val startSec = if (ts != null) (max(0.0, ts.first) * 10.0).roundToInt() / 10.0 else found.size * 16.0
+                if (inner.lowercase().startsWith("cue:")) {
+                    val cueName = inner.substring(4).trim()
+                    found.add(KocretSection(cueName, startSec, 1, true, Color.rgb(245, 166, 40)))
+                    cueCount++
+                } else {
+                    val col = KocretPalette.sectionColors[partCount % KocretPalette.sectionColors.size]
+                    found.add(KocretSection(inner, startSec, 1, false, col))
+                    partCount++
+                }
+            }
+        }
+        if (found.isEmpty()) {
+            setStatus("Tidak ditemukan tanda [Intro], [Verse 1], [Cue: ...], dst di kotak Lirik & Chord.")
+            return
+        }
+        found.sortBy { it.startSec }
+        song.sections.clear()
+        song.sections.addAll(found)
+        refreshSectionsUI()
+        timelineView.invalidate()
+        setStatus("Auto-Sync selesai: $partCount Part & $cueCount Cue otomatis dibuat dari Lirik!")
+    }
+
+    private fun showShiftAllMarkersOffsetDialog() {
+        val song = engine.currentSong
+        val suggested = song.tracks.firstOrNull()?.clips?.firstOrNull()?.startOffsetSec ?: 0.0
+        val input = EditText(this).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL or InputType.TYPE_NUMBER_FLAG_SIGNED
+            setText(String.format("%.1f", suggested))
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Geser Semua Waktu Part, Cue & Lirik")
+            .setMessage("Masukkan detik geser (misal 2.4 untuk maju, atau -2.4 untuk mundur):")
+            .setView(input)
+            .setPositiveButton("Geser Semua") { _, _ ->
+                val delta = input.text.toString().toDoubleOrNull() ?: return@setPositiveButton
+                if (kotlin.math.abs(delta) < 0.001) return@setPositiveButton
+                for (sec in song.sections) {
+                    sec.startSec = (max(0.0, sec.startSec + delta) * 10.0).roundToInt() / 10.0
+                }
+                song.sections.sortBy { it.startSec }
+                val outLines = song.lyricsText.lines().map { line ->
+                    val ts = parseTimestampLine(line)
+                    if (ts != null) {
+                        val ns = max(0.0, ts.first + delta)
+                        val mins = (ns / 60.0).toInt()
+                        val rem = ns - mins * 60.0
+                        String.format("[%02d:%04.1f] %s", mins, rem, ts.second)
+                    } else line
+                }
+                song.lyricsText = outLines.joinToString("\n")
+                refreshChordsUI()
+                refreshSectionsUI()
+                timelineView.invalidate()
+                setStatus(String.format("Semua Part, Cue & Timestamp lirik digeser %+.1f detik.", delta))
+            }
+            .setNegativeButton("Batal", null)
+            .show()
+    }
+
+    private fun updateTransposeLabelAndTeleprompter() {
+        val s = engine.currentSong
+        val keyShown = KocretChordTransposer.transposeNote(s.keyName, s.transposeSemitones)
+        val sign = if (s.transposeSemitones > 0) "+${s.transposeSemitones}" else "${s.transposeSemitones}"
+        transposeBadge.text = "$keyShown ($sign)"
+        performLyricsText.text = KocretChordTransposer.transposeLyrics(s.lyricsText, s.transposeSemitones)
     }
 
     private fun refreshChordsUI() {
         val s = engine.currentSong
-        val keyShown = KocretChordTransposer.transposeNote(s.keyName, s.transposeSemitones)
-        val sign = if (s.transposeSemitones > 0) "+${s.transposeSemitones}" else "${s.transposeSemitones}"
-        transposeBadge.text = "Key: $keyShown ($sign)"
+        isUpdatingChordsFields = true
+        if (::editTitleField.isInitialized && editTitleField.text.toString() != s.title) editTitleField.setText(s.title)
+        if (::editArtistField.isInitialized && editArtistField.text.toString() != s.artist) editArtistField.setText(s.artist)
+        if (::editKeyField.isInitialized && editKeyField.text.toString() != s.keyName) editKeyField.setText(s.keyName)
+        if (::editBeat1Field.isInitialized) editBeat1Field.setText(String.format("%.3f", s.beat1Sec))
+        if (::editMeterSpinner.isInitialized) {
+            val mIdx = when (s.meter) { 3 -> 1; 6 -> 2; else -> 0 }
+            editMeterSpinner.setSelection(mIdx, false)
+        }
         if (chordsEditor.text.toString() != s.lyricsText) chordsEditor.setText(s.lyricsText)
-        val transposed = KocretChordTransposer.transposeLyrics(s.lyricsText, s.transposeSemitones)
-        chordsPreview.text = transposed
-        performLyricsText.text = transposed
+        isUpdatingChordsFields = false
+        updateTransposeLabelAndTeleprompter()
     }
 
     private fun cycleRouting() {
@@ -1433,6 +2152,171 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
             engine.currentSong.bpm = bpm.roundToInt().toDouble()
             refreshTransport()
         }
+    }
+
+    private fun pushClipUndo(tr: KocretTrack) {
+        val snap = tr.clips.map { it.copy() }
+        clipUndoStack.addLast(tr.trackId to snap)
+        if (clipUndoStack.size > 30) clipUndoStack.removeFirst()
+        clipRedoStack.clear()
+    }
+
+    private fun snapPlayheadForPaste(): Double {
+        val song = engine.currentSong
+        val raw = engine.playheadSec
+        val beatSec = 60.0 / max(40.0, song.bpm)
+        val barSec = beatSec * max(1, song.meter)
+        return when (timelineView.snapMode) {
+            SnapMode.BAR -> max(0.0, song.beat1Sec + ((raw - song.beat1Sec) / barSec).roundToInt() * barSec)
+            SnapMode.BEAT -> max(0.0, song.beat1Sec + ((raw - song.beat1Sec) / beatSec).roundToInt() * beatSec)
+            SnapMode.FREE -> max(0.0, raw)
+        }
+    }
+
+    private fun copySelectedWaveformClip() {
+        val tr = engine.currentSong.tracks.getOrNull(timelineView.selectedTrackIndex)
+        val cl = tr?.clips?.firstOrNull { it.clipId == timelineView.selectedClipId } ?: tr?.clips?.firstOrNull()
+        if (cl == null) {
+            setStatus("Ketuk dulu clip waveform yang ingin disalin.")
+            return
+        }
+        copiedClip = cl.copy()
+        setStatus("Clip '${cl.name}' (${String.format("%.1f", cl.clipDurationSec)}s) disalin — arahkan playhead ke bar tujuan lalu tekan 'Paste Clip'.")
+    }
+
+    private fun pasteWaveformClipAtPlayhead() {
+        val srcClip = copiedClip
+        if (srcClip == null) {
+            setStatus("Belum ada clip yang disalin. Pilih clip lalu tekan 'Copy Clip' dulu.")
+            return
+        }
+        val tr = engine.currentSong.tracks.getOrNull(timelineView.selectedTrackIndex)
+        if (tr == null) {
+            setStatus("Pilih track tujuan dulu di tab Arrange.")
+            return
+        }
+        pushClipUndo(tr)
+        val destSec = snapPlayheadForPaste()
+        val pasted = srcClip.copy(
+            clipId = UUID.randomUUID().toString(),
+            startOffsetSec = destSec
+        )
+        tr.clips.add(pasted)
+        tr.clips.sortBy { it.startOffsetSec }
+        timelineView.selectedClipId = pasted.clipId
+        val endSec = pasted.startOffsetSec + pasted.clipDurationSec
+        if (endSec + 10.0 > engine.currentSong.durationSec) engine.currentSong.durationSec = endSec + 10.0
+        timelineView.requestLayout()
+        timelineView.invalidate()
+        setStatus("Clip '${pasted.name}' di-paste ke ${String.format("%.1f", destSec)}s pada track '${tr.name}'.")
+    }
+
+    private fun duplicateSelectedWaveformClip() {
+        val tr = engine.currentSong.tracks.getOrNull(timelineView.selectedTrackIndex)
+        val cl = tr?.clips?.firstOrNull { it.clipId == timelineView.selectedClipId } ?: tr?.clips?.firstOrNull()
+        if (tr == null || cl == null) {
+            setStatus("Ketuk dulu clip waveform yang ingin diduplikasi.")
+            return
+        }
+        pushClipUndo(tr)
+        val dup = cl.copy(
+            clipId = UUID.randomUUID().toString(),
+            startOffsetSec = cl.startOffsetSec + cl.clipDurationSec
+        )
+        tr.clips.add(dup)
+        tr.clips.sortBy { it.startOffsetSec }
+        timelineView.selectedClipId = dup.clipId
+        val endSec = dup.startOffsetSec + dup.clipDurationSec
+        if (endSec + 10.0 > engine.currentSong.durationSec) engine.currentSong.durationSec = endSec + 10.0
+        timelineView.requestLayout()
+        timelineView.invalidate()
+        setStatus("Clip '${dup.name}' diduplikasi langsung di ${String.format("%.1f", dup.startOffsetSec)}s.")
+    }
+
+    private fun undoWaveformEdit() {
+        if (clipUndoStack.isEmpty()) {
+            setStatus("Tidak ada riwayat edit waveform untuk di-Undo.")
+            return
+        }
+        val (tid, prevClips) = clipUndoStack.removeLast()
+        val tr = engine.currentSong.tracks.firstOrNull { it.trackId == tid } ?: return
+        clipRedoStack.addLast(tid to tr.clips.map { it.copy() })
+        tr.clips.clear()
+        tr.clips.addAll(prevClips.map { it.copy() })
+        timelineView.selectedClipId = tr.clips.firstOrNull()?.clipId
+        timelineView.requestLayout()
+        timelineView.invalidate()
+        setStatus("Undo edit waveform pada '${tr.name}'.")
+    }
+
+    private fun redoWaveformEdit() {
+        if (clipRedoStack.isEmpty()) {
+            setStatus("Tidak ada riwayat edit waveform untuk di-Redo.")
+            return
+        }
+        val (tid, nextClips) = clipRedoStack.removeLast()
+        val tr = engine.currentSong.tracks.firstOrNull { it.trackId == tid } ?: return
+        clipUndoStack.addLast(tid to tr.clips.map { it.copy() })
+        tr.clips.clear()
+        tr.clips.addAll(nextClips.map { it.copy() })
+        timelineView.selectedClipId = tr.clips.firstOrNull()?.clipId
+        timelineView.requestLayout()
+        timelineView.invalidate()
+        setStatus("Redo edit waveform pada '${tr.name}'.")
+    }
+
+    private fun showEditTrackClipDialog() {
+        val tr = engine.currentSong.tracks.getOrNull(timelineView.selectedTrackIndex)
+        if (tr == null) {
+            setStatus("Belum ada track audio yang dipilih.")
+            return
+        }
+        val cl = tr.clips.firstOrNull { it.clipId == timelineView.selectedClipId } ?: tr.clips.firstOrNull()
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(10), dp(16), dp(6))
+        }
+        fun addField(label: String, initial: String, numeric: Boolean = false): EditText {
+            box.addView(TextView(this).apply { text = label; textSize = 11.5f; setPadding(0, dp(4), 0, dp(2)) })
+            val ed = EditText(this).apply {
+                setText(initial)
+                if (numeric) inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL or InputType.TYPE_NUMBER_FLAG_SIGNED
+            }
+            box.addView(ed)
+            return ed
+        }
+        val nameEd = addField("Nama Track:", tr.name)
+        val warpChk = android.widget.CheckBox(this).apply {
+            text = "Aktifkan WARP (Ikuti BPM Proyek)"
+            isChecked = tr.warpEnabled
+        }
+        box.addView(warpChk)
+        val origBpmEd = addField("BPM Asli Track (untuk WARP):", String.format("%.1f", tr.origBpm), true)
+        val pitchEd = addField("Pitch Semitones (-12 .. +12):", String.format("%.1f", tr.pitchSemitones), true)
+        val startEd = if (cl != null) addField("Posisi Clip Mulai (detik):", String.format("%.2f", cl.startOffsetSec), true) else null
+        val trimEd = if (cl != null) addField("Trim Awal Clip (detik):", String.format("%.2f", cl.trimStartSec), true) else null
+        val durEd = if (cl != null) addField("Durasi Clip (detik):", String.format("%.2f", cl.clipDurationSec), true) else null
+
+        AlertDialog.Builder(this)
+            .setTitle("Edit Track & Clip Waveform")
+            .setView(ScrollView(this).apply { addView(box) })
+            .setPositiveButton("Terapkan") { _, _ ->
+                tr.name = nameEd.text.toString().trim().ifEmpty { tr.name }
+                tr.warpEnabled = warpChk.isChecked
+                tr.origBpm = (origBpmEd.text.toString().toDoubleOrNull() ?: tr.origBpm).coerceIn(40.0, 260.0)
+                tr.pitchSemitones = (pitchEd.text.toString().toFloatOrNull() ?: tr.pitchSemitones).coerceIn(-12f, 12f)
+                if (cl != null && startEd != null && trimEd != null && durEd != null) {
+                    cl.startOffsetSec = max(0.0, startEd.text.toString().toDoubleOrNull() ?: cl.startOffsetSec)
+                    cl.trimStartSec = (trimEd.text.toString().toDoubleOrNull() ?: cl.trimStartSec).coerceIn(0.0, max(0.0, tr.durationSec - 0.25))
+                    cl.clipDurationSec = (durEd.text.toString().toDoubleOrNull() ?: cl.clipDurationSec).coerceIn(0.25, max(0.25, tr.durationSec - cl.trimStartSec))
+                }
+                timelineView.requestLayout()
+                timelineView.invalidate()
+                rebuildMixerUI()
+                setStatus("Track '${tr.name}' diperbarui.")
+            }
+            .setNegativeButton("Batal", null)
+            .show()
     }
 
     private fun showBpmEditDialog() {
@@ -1577,18 +2461,18 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
 
     private fun showShortcutsDialog() {
         AlertDialog.Builder(this)
-            .setTitle("Panduan & Shortcut Kocret Sequencer")
+            .setTitle("Panduan Kocret Sequencer Android")
             .setMessage(
-                "GROOVE GRID (SENTUH):\n" +
+                "GROOVE GRID (LAYAR SENTUH):\n" +
                     "• Ketuk sel kosong = tambah not | Ketuk not = hapus\n" +
                     "• Geser not Kiri/Kanan = Micro-Timing Off-Grid (-48%..+48%)\n" +
                     "• Geser not Atas/Bawah = Atur Velocity\n" +
                     "• Geser nama sample (kolom kiri ⋮) Atas/Bawah = Pindah urutan sample\n\n" +
-                    "KEYBOARD EKSTERNAL (USB/BT):\n" +
-                    "• Space = Play/Pause | Enter = Stop | Esc = PANIC\n" +
-                    "• Q (atau Shift+K) = Groove ON/OFF\n" +
-                    "• A=Intro, S=Var A, D=Var B, F=Var C, G=Var D\n" +
-                    "• H=Fill 1, J=Fill 2, K=Fill 3, L=Fill 4, ;=Break, '=Ending"
+                    "CHORDS, PART & VOICE CUE:\n" +
+                    "• Tab Chords: atur Judul, Artis, Nada, Birama, Beat 1, Auto-Sync Lirik, Import .LRC, Geser Offset\n" +
+                    "• Panel kanan: tambah +Part / +Cue, atur waktu (detik), ulangan (1x-4x/∞), Set Now, pindah & lompat Part\n\n" +
+                    "USB OTG & BLE MIDI:\n" +
+                    "• Nyalakan MIDI Learn di tab Groove MIDI → ketuk sample → tekan pad/tuts controller (channel otomatis terkunci)."
             )
             .setPositiveButton("Tutup", null)
             .show()
@@ -1633,6 +2517,18 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
         val txt = String.format("%02d:%04.1f | B%d.%d", mins, rem, bar, beat)
         timeReadout.text = txt
         performBigTime.text = txt
+        var activePartName: String? = null
+        for (i in s.sections.indices.reversed()) {
+            val sc = s.sections[i]
+            if (!sc.isCueOnly && sec >= sc.startSec - 0.05) {
+                activePartName = sc.name
+                break
+            }
+        }
+        if (activePartName != null) {
+            val targetTitle = "PART: ${activePartName.uppercase()}"
+            if (performSectionTitle.text.toString() != targetTitle) performSectionTitle.text = targetTitle
+        }
         if (activeTabIndex == 1) timelineView.invalidate()
     }
 
