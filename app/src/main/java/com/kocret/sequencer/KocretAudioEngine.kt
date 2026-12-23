@@ -15,7 +15,10 @@ import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Build
 import android.os.Handler
+import android.os.Bundle
 import android.os.Looper
+import android.speech.tts.TextToSpeech
+import java.util.Locale
 import android.os.Process
 import android.util.Base64
 import org.json.JSONArray
@@ -125,6 +128,9 @@ class KocretAudioEngine(private val context: Context) {
     @Volatile var clickVolume: Float = 0.72f
     @Volatile var cueEnabled: Boolean = true
     @Volatile var cueVolume: Float = 0.80f
+    @Volatile var cueLeadInBeats: Int = 2 // 1, 2, or 4 beats before Part/Cue
+    private var tts: TextToSpeech? = null
+    @Volatile private var ttsReady: Boolean = false
     @Volatile var splitRouting: SplitRoutingMode = SplitRoutingMode.STEREO
     @Volatile var liveMonitorEnabled: Boolean = false
 
@@ -149,6 +155,8 @@ class KocretAudioEngine(private val context: Context) {
     private var grooveGridCounter: Int = 0
     private var lastClickBeatIndex: Int = -1
     private var lastCueSectionIdx: Int = -1
+    private var repeatSectionIdx: Int = -1
+    private var repeatCountDone: Int = 0
 
     // Simple 1-pole / stereo delay FX state for Groove Bus
     private val delayBufL = FloatArray(SAMPLE_RATE)
@@ -172,7 +180,50 @@ class KocretAudioEngine(private val context: Context) {
         cueBeepPcm = synthesizeClick(760.0, 0.090, 0.65f)
         loadBundledSamples()
         initDefaultKitAndPatterns()
+        initVoiceCueTts()
         startAudioThread()
+    }
+
+    private fun initVoiceCueTts() {
+        try {
+            tts = TextToSpeech(appContext) { status ->
+                if (status == TextToSpeech.SUCCESS) {
+                    tts?.language = Locale.US
+                    tts?.setSpeechRate(1.18f)
+                    ttsReady = true
+                }
+            }
+        } catch (_: Throwable) {
+            ttsReady = false
+        }
+    }
+
+    fun speakVoiceCue(phrase: String) {
+        if (!cueEnabled || phrase.isBlank()) return
+        val vol = cueVolume.coerceIn(0f, 1f)
+        if (vol <= 0.01f) return
+        if (ttsReady && tts != null) {
+            mainHandler.post {
+                try {
+                    val params = Bundle().apply {
+                        putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, vol)
+                    }
+                    tts?.speak(phrase, TextToSpeech.QUEUE_FLUSH, params, "cue_${System.nanoTime()}")
+                } catch (_: Throwable) {
+                    triggerInternalVoice(cueBeepPcm, vol * 0.7f, 0f, 0, true)
+                }
+            }
+        } else {
+            triggerInternalVoice(cueBeepPcm, vol * 0.7f, 0f, 0, true)
+        }
+    }
+
+    fun testVoiceCue() {
+        val prev = cueEnabled
+        cueEnabled = true
+        speakVoiceCue("Chorus, one, two, three, four")
+        triggerInternalVoice(cueBeepPcm, cueVolume * 0.5f, 0f, 0, true)
+        cueEnabled = prev
     }
 
     private fun synthesizeClick(freqHz: Double, durSec: Double, amp: Float): FloatArray {
@@ -367,6 +418,11 @@ class KocretAudioEngine(private val context: Context) {
         running.set(false)
         stopRecording()
         try {
+            tts?.stop()
+            tts?.shutdown()
+            tts = null
+        } catch (_: Throwable) {}
+        try {
             audioThread?.join(500)
         } catch (_: Throwable) {
         }
@@ -414,13 +470,47 @@ class KocretAudioEngine(private val context: Context) {
                     }
                 }
 
-                // Section Pre-Cue indicator
+                // Section Pre-Cue Voice & Beep (Lead-in 1/2/4 beats)
                 if (cueEnabled && song.sections.isNotEmpty()) {
+                    val leadSec = beatSec * cueLeadInBeats.coerceIn(1, 4)
                     for (si in song.sections.indices) {
                         val s = song.sections[si]
-                        if (abs(curSec - (s.startSec - beatSec)) < 0.015 && lastCueSectionIdx != si) {
+                        val triggerAt = max(0.0, s.startSec - leadSec)
+                        if (abs(curSec - triggerAt) < 0.012 && lastCueSectionIdx != si) {
                             lastCueSectionIdx = si
-                            triggerInternalVoice(cueBeepPcm, cueVolume * 0.7f, 0f, 0, true)
+                            triggerInternalVoice(cueBeepPcm, cueVolume * 0.45f, 0f, 0, true)
+                            speakVoiceCue(s.name)
+                        }
+                    }
+                }
+
+                // Section Repeat Engine (2x, 3x, 4x, ∞)
+                if (song.sections.isNotEmpty()) {
+                    var activePartIdx = -1
+                    var nextPartStart = song.durationSec
+                    for (si in song.sections.indices) {
+                        val sec = song.sections[si]
+                        if (sec.isCueOnly) continue
+                        if (curSec >= sec.startSec - 0.02) {
+                            activePartIdx = si
+                        } else if (activePartIdx >= 0) {
+                            nextPartStart = sec.startSec
+                            break
+                        }
+                    }
+                    if (activePartIdx >= 0) {
+                        val activeSec = song.sections[activePartIdx]
+                        if (repeatSectionIdx != activePartIdx) {
+                            repeatSectionIdx = activePartIdx
+                            repeatCountDone = 1
+                        }
+                        val needRepeat = (activeSec.repeatCount == 0) || (repeatCountDone < activeSec.repeatCount)
+                        if (needRepeat && curSec >= nextPartStart - 0.015 && nextPartStart > activeSec.startSec + 0.5) {
+                            if (activeSec.repeatCount != 0) repeatCountDone++
+                            playheadSec = activeSec.startSec
+                            lastClickBeatIndex = -1
+                            lastCueSectionIdx = -1
+                            if (cueEnabled) speakVoiceCue("Repeat ${activeSec.name}")
                         }
                     }
                 }
@@ -678,6 +768,8 @@ class KocretAudioEngine(private val context: Context) {
         playheadSec = 0.0
         lastClickBeatIndex = -1
         lastCueSectionIdx = -1
+        repeatSectionIdx = -1
+        repeatCountDone = 0
         stopRecording()
     }
 
@@ -693,6 +785,8 @@ class KocretAudioEngine(private val context: Context) {
         playheadSec = sec.coerceIn(0.0, currentSong.durationSec)
         lastClickBeatIndex = -1
         lastCueSectionIdx = -1
+        repeatSectionIdx = -1
+        repeatCountDone = 0
     }
 
     fun startGroove() {
@@ -1553,6 +1647,7 @@ class KocretAudioEngine(private val context: Context) {
                 put("clickEnabled", clickEnabled)
                 put("cueEnabled", cueEnabled)
                 put("cueVolume", cueVolume.toDouble())
+                put("cueLeadInBeats", cueLeadInBeats)
                 put("splitRouting", splitRouting.ordinal)
             }
             file.writeText(root.toString(2))
@@ -1599,6 +1694,7 @@ class KocretAudioEngine(private val context: Context) {
             clickEnabled = root.optBoolean("clickEnabled", clickEnabled)
             cueEnabled = root.optBoolean("cueEnabled", cueEnabled)
             cueVolume = root.optDouble("cueVolume", cueVolume.toDouble()).toFloat()
+            cueLeadInBeats = root.optInt("cueLeadInBeats", cueLeadInBeats).coerceIn(1, 4)
             val sr = root.optInt("splitRouting", 0)
             splitRouting = SplitRoutingMode.values().getOrElse(sr) { SplitRoutingMode.STEREO }
             true
