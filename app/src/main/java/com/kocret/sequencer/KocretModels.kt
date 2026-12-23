@@ -44,6 +44,24 @@ data class KocretFX(
         put("delayTimeMs", delayTimeMs.toDouble())
     }
 
+    fun hasActiveFx(): Boolean =
+        kotlin.math.abs(eqLowDb) > 0.25f ||
+        kotlin.math.abs(eqMidDb) > 0.25f ||
+        kotlin.math.abs(eqHighDb) > 0.25f ||
+        compAmount > 0.02f ||
+        reverbMix > 0.02f ||
+        delayMix > 0.02f
+
+    fun reset() {
+        eqLowDb = 0f
+        eqMidDb = 0f
+        eqHighDb = 0f
+        compAmount = 0f
+        reverbMix = 0f
+        delayMix = 0f
+        delayTimeMs = 260f
+    }
+
     fun loadFromJson(o: JSONObject?) {
         if (o == null) return
         eqLowDb = o.optDouble("eqLowDb", 0.0).toFloat()
@@ -196,6 +214,12 @@ class KocretTrack(
     var peaks: FloatArray = FloatArray(0)
     val clips: MutableList<KocretClip> = ArrayList()
     val fx: KocretFX = KocretFX()
+    // Transient real-time DSP filter states (audio thread only)
+    var dspLowL: Float = 0f
+    var dspLowR: Float = 0f
+    var dspMidL: Float = 0f
+    var dspMidR: Float = 0f
+    var dspCompEnv: Float = 0f
 }
 
 data class KocretSection(

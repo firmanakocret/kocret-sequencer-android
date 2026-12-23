@@ -166,6 +166,16 @@ class KocretAudioEngine(private val context: Context) {
     private var eqLowStateR = 0f
     private var eqHighStateL = 0f
     private var eqHighStateR = 0f
+    // Shared stereo Track FX Send buffers (Delay + Reverb, zero audio-thread GC)
+    private val trackDelayBufL = FloatArray(SAMPLE_RATE)
+    private val trackDelayBufR = FloatArray(SAMPLE_RATE)
+    private var trackDelayIdx = 0
+    private val trackRevBufL = FloatArray(4800)
+    private val trackRevBufR = FloatArray(5231)
+    private var trackRevIdxL = 0
+    private var trackRevIdxR = 0
+    private var trackRevLpL = 0f
+    private var trackRevLpR = 0f
 
     // AudioRecord state
     private var recordThread: Thread? = null
@@ -515,7 +525,15 @@ class KocretAudioEngine(private val context: Context) {
                     }
                 }
 
-                // Multitrack audio mix
+                // Multitrack audio mix with per-track 3-band EQ, Comp, Reverb & Delay sends
+                var trDelaySendL = 0f
+                var trDelaySendR = 0f
+                var trDelayTimeMs = 260f
+                var trHasDelay = false
+                var trRevSendL = 0f
+                var trRevSendR = 0f
+                var trHasRev = false
+
                 for (tr in song.tracks) {
                     val pcm = tr.pcmStereo ?: continue
                     if (tr.muted) continue
@@ -528,6 +546,9 @@ class KocretAudioEngine(private val context: Context) {
                     val pitchRatio = 2.0.pow(tr.pitchSemitones.toDouble() / 12.0)
                     val speed = rateRatio * pitchRatio
 
+                    var tL = 0f
+                    var tR = 0f
+                    var hitClip = false
                     for (cl in tr.clips) {
                         val localSec = curSec - cl.startOffsetSec
                         if (localSec >= 0.0 && localSec < cl.clipDurationSec) {
@@ -535,11 +556,96 @@ class KocretAudioEngine(private val context: Context) {
                             val srcFrame = (srcSec * tr.sampleRate).toInt()
                             val idx2 = srcFrame * 2
                             if (idx2 >= 0 && idx2 + 1 < pcm.size) {
-                                mainL += pcm[idx2] * panL
-                                mainR += pcm[idx2 + 1] * panR
+                                tL += pcm[idx2] * panL
+                                tR += pcm[idx2 + 1] * panR
+                                hitClip = true
                             }
                         }
                     }
+                    if (!hitClip) continue
+
+                    val fx = tr.fx
+                    // Per-track 3-band EQ (Low / Mid / High)
+                    if (abs(fx.eqLowDb) > 0.2f || abs(fx.eqMidDb) > 0.2f || abs(fx.eqHighDb) > 0.2f) {
+                        tr.dspLowL += 0.042f * (tL - tr.dspLowL)
+                        tr.dspLowR += 0.042f * (tR - tr.dspLowR)
+                        tr.dspMidL += 0.24f * (tL - tr.dspMidL)
+                        tr.dspMidR += 0.24f * (tR - tr.dspMidR)
+                        val lowL = tr.dspLowL
+                        val lowR = tr.dspLowR
+                        val midL = tr.dspMidL - lowL
+                        val midR = tr.dspMidR - lowR
+                        val hiL = tL - tr.dspMidL
+                        val hiR = tR - tr.dspMidR
+                        val gLow = 10f.pow(fx.eqLowDb / 20f)
+                        val gMid = 10f.pow(fx.eqMidDb / 20f)
+                        val gHi = 10f.pow(fx.eqHighDb / 20f)
+                        tL = lowL * gLow + midL * gMid + hiL * gHi
+                        tR = lowR * gLow + midR * gMid + hiR * gHi
+                    }
+
+                    // Per-track soft compressor
+                    if (fx.compAmount > 0.02f) {
+                        val peak = max(abs(tL), abs(tR))
+                        val coeff = if (peak > tr.dspCompEnv) 0.08f else 0.002f
+                        tr.dspCompEnv += coeff * (peak - tr.dspCompEnv)
+                        val thresh = 0.55f - fx.compAmount * 0.35f
+                        if (tr.dspCompEnv > thresh && tr.dspCompEnv > 0.0001f) {
+                            val ratio = 1f + fx.compAmount * 4f
+                            val over = tr.dspCompEnv - thresh
+                            val targetEnv = thresh + over / ratio
+                            val gain = (targetEnv / tr.dspCompEnv) * (1f + fx.compAmount * 0.35f)
+                            tL *= gain
+                            tR *= gain
+                        } else {
+                            val makeup = 1f + fx.compAmount * 0.22f
+                            tL *= makeup
+                            tR *= makeup
+                        }
+                    }
+
+                    // Per-track Delay & Reverb sends
+                    if (fx.delayMix > 0.02f) {
+                        trDelaySendL += tL * fx.delayMix
+                        trDelaySendR += tR * fx.delayMix
+                        trDelayTimeMs = fx.delayTimeMs
+                        trHasDelay = true
+                    }
+                    if (fx.reverbMix > 0.02f) {
+                        trRevSendL += tL * fx.reverbMix
+                        trRevSendR += tR * fx.reverbMix
+                        trHasRev = true
+                    }
+
+                    mainL += tL
+                    mainR += tR
+                }
+
+                // Process shared stereo Track Delay return
+                if (trHasDelay || abs(trackDelayBufL[trackDelayIdx]) > 0.0002f) {
+                    val dSamp = ((trDelayTimeMs / 1000f) * SAMPLE_RATE).toInt().coerceIn(441, SAMPLE_RATE - 1)
+                    val rIdx = (trackDelayIdx - dSamp + SAMPLE_RATE) % SAMPLE_RATE
+                    val dl = trackDelayBufL[rIdx]
+                    val dr = trackDelayBufR[rIdx]
+                    trackDelayBufL[trackDelayIdx] = trDelaySendL + dl * 0.38f
+                    trackDelayBufR[trackDelayIdx] = trDelaySendR + dr * 0.38f
+                    trackDelayIdx = (trackDelayIdx + 1) % SAMPLE_RATE
+                    mainL += dl * 0.55f
+                    mainR += dr * 0.55f
+                }
+
+                // Process shared stereo Track Reverb return (damped cross-feedback comb)
+                if (trHasRev || abs(trackRevLpL) > 0.0002f || abs(trackRevLpR) > 0.0002f) {
+                    val rl = trackRevBufL[trackRevIdxL]
+                    val rr = trackRevBufR[trackRevIdxR]
+                    trackRevLpL += 0.28f * (rl - trackRevLpL)
+                    trackRevLpR += 0.28f * (rr - trackRevLpR)
+                    trackRevBufL[trackRevIdxL] = trRevSendL + trackRevLpR * 0.62f
+                    trackRevBufR[trackRevIdxR] = trRevSendR + trackRevLpL * 0.62f
+                    trackRevIdxL = (trackRevIdxL + 1) % trackRevBufL.size
+                    trackRevIdxR = (trackRevIdxR + 1) % trackRevBufR.size
+                    mainL += trackRevLpL * 0.50f
+                    mainR += trackRevLpR * 0.50f
                 }
 
                 playheadSec += 1.0 / SAMPLE_RATE

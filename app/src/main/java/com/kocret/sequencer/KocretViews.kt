@@ -433,11 +433,13 @@ class KocretTimelineView(context: Context) : View(context) {
     var onSeek: ((Double) -> Unit)? = null
     var onTrackSelected: ((Int) -> Unit)? = null
     var onClipModified: ((String) -> Unit)? = null
+    var onTrackMixChanged: (() -> Unit)? = null
+    var onOpenTrackFx: ((Int) -> Unit)? = null
 
     private val density = resources.displayMetrics.density
     private val rulerH = 26f * density
-    private val trackH = 58f * density
-    private val headerW = 112f * density
+    private val trackH = 74f * density
+    private val headerW = 162f * density
     private val handleHitPx = 18f * density
 
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -555,25 +557,92 @@ class KocretTimelineView(context: Context) : View(context) {
                 paint.strokeWidth = 1f * density
                 canvas.drawLine(0f, y + trackH - 1f, width.toFloat(), y + trackH - 1f, paint)
 
-                // Track header
-                paint.color = if (selected) Color.rgb(42, 52, 74) else Color.rgb(24, 28, 38)
+                // DAW Track Header (Name + Vol/Pan + M / S / FX / W buttons + Interactive Volume Fader)
+                paint.color = if (selected) Color.rgb(36, 45, 66) else Color.rgb(22, 26, 36)
                 canvas.drawRect(0f, y, headerW - 2f * density, y + trackH - 2f, paint)
                 paint.color = tr.color
                 canvas.drawRect(0f, y, 4f * density, y + trackH - 2f, paint)
+
+                // Row 1: Track name + live Vol% / Pan badge
                 textPaint.color = Color.WHITE
-                textPaint.textSize = 10.5f * density
+                textPaint.textSize = 10f * density
                 textPaint.isFakeBoldText = true
-                canvas.drawText(tr.name.take(13), 8f * density, y + 20f * density, textPaint)
-                textPaint.color = Color.rgb(160, 175, 195)
-                textPaint.textSize = 8.8f * density
+                canvas.drawText(tr.name.take(13), 8f * density, y + 15f * density, textPaint)
+
+                val volTxt = "${(tr.volume * 100).toInt()}%"
+                val panTxt = when {
+                    tr.pan < -0.04f -> " L${(-tr.pan * 100).toInt()}"
+                    tr.pan > 0.04f -> " R${(tr.pan * 100).toInt()}"
+                    else -> ""
+                }
+                val rightLbl = volTxt + panTxt
+                textPaint.color = if (tr.muted) Color.rgb(248, 113, 113) else Color.rgb(148, 163, 184)
+                textPaint.textSize = 8.5f * density
                 textPaint.isFakeBoldText = false
-                val tag = buildString {
-                    if (tr.muted) append("M ")
-                    if (tr.solo) append("S ")
-                    if (tr.warpEnabled) append("WARP ")
-                    if (abs(tr.pitchSemitones) > 0.05f) append(String.format("%+.0fst", tr.pitchSemitones))
-                }.ifBlank { "${(tr.volume * 100).toInt()}%" }
-                canvas.drawText(tag.trim(), 8f * density, y + 38f * density, textPaint)
+                val rw = textPaint.measureText(rightLbl)
+                canvas.drawText(rightLbl, headerW - 8f * density - rw, y + 15f * density, textPaint)
+
+                // Row 2: 4 DAW pill buttons (M, S, FX, W) — color-only ON/OFF (no checkmarks)
+                val btnTop = y + 21f * density
+                val btnBot = y + 43f * density
+                val btnStartX = 8f * density
+                val btnGap = 4f * density
+                val btnW = (headerW - 16f * density - btnGap * 3f) / 4f
+                val fxActive = tr.fx.hasActiveFx() || abs(tr.pan) > 0.04f || abs(tr.pitchSemitones) > 0.05f
+
+                val btnSpecs = arrayOf(
+                    Triple("M", tr.muted, Color.rgb(185, 28, 28)),
+                    Triple("S", tr.solo, Color.rgb(202, 138, 4)),
+                    Triple("FX", fxActive, Color.rgb(124, 58, 237)),
+                    Triple("W", tr.warpEnabled, Color.rgb(21, 128, 61))
+                )
+                textPaint.textSize = 9f * density
+                textPaint.isFakeBoldText = true
+                for (bIdx in 0 until 4) {
+                    val (bLbl, bOn, bOnColor) = btnSpecs[bIdx]
+                    val bl = btnStartX + bIdx * (btnW + btnGap)
+                    val br = bl + btnW
+                    paint.color = if (bOn) bOnColor else Color.rgb(34, 40, 56)
+                    rectF.set(bl, btnTop, br, btnBot)
+                    canvas.drawRoundRect(rectF, 4f * density, 4f * density, paint)
+                    strokePaint.color = if (bOn) Color.argb(210, 255, 255, 255) else Color.rgb(66, 78, 108)
+                    strokePaint.strokeWidth = 1f * density
+                    canvas.drawRoundRect(rectF, 4f * density, 4f * density, strokePaint)
+                    textPaint.color = Color.WHITE
+                    val tw = textPaint.measureText(bLbl)
+                    canvas.drawText(bLbl, bl + (btnW - tw) * 0.5f, btnBot - 7f * density, textPaint)
+                }
+
+                // Row 3: Interactive Horizontal Volume Fader (0% .. 120%)
+                val faderL = 8f * density
+                val faderR = headerW - 10f * density
+                val faderCy = y + 58f * density
+                val railH = 5f * density
+                val faderFrac = (tr.volume / 1.2f).coerceIn(0f, 1f)
+                val fillX = faderL + (faderR - faderL) * faderFrac
+
+                // Fader rail background
+                paint.color = Color.rgb(14, 18, 26)
+                rectF.set(faderL, faderCy - railH * 0.5f, faderR, faderCy + railH * 0.5f)
+                canvas.drawRoundRect(rectF, 3f * density, 3f * density, paint)
+
+                // Unity 100% tick mark
+                val unityX = faderL + (faderR - faderL) * (1.0f / 1.2f)
+                paint.color = Color.rgb(90, 104, 132)
+                paint.strokeWidth = 1f * density
+                canvas.drawLine(unityX, faderCy - 5f * density, unityX, faderCy + 5f * density, paint)
+
+                // Fader active fill
+                paint.color = if (tr.muted) Color.rgb(100, 110, 128) else tr.color
+                rectF.set(faderL, faderCy - railH * 0.5f, fillX, faderCy + railH * 0.5f)
+                canvas.drawRoundRect(rectF, 3f * density, 3f * density, paint)
+
+                // Fader thumb knob
+                paint.color = Color.WHITE
+                canvas.drawCircle(fillX, faderCy, 5.5f * density, paint)
+                strokePaint.color = Color.rgb(20, 24, 34)
+                strokePaint.strokeWidth = 1.2f * density
+                canvas.drawCircle(fillX, faderCy, 5.5f * density, strokePaint)
 
                 // Clips & accurately sliced waveform peaks
                 for (cl in tr.clips) {
@@ -656,13 +725,63 @@ class KocretTimelineView(context: Context) : View(context) {
                 dragDidMove = false
                 dragStartX = x
 
-                // 1. Track header tap -> select track
+                // 1. Track header tap -> M / S / FX / W buttons, Volume Fader drag, or select track
                 if (x < headerW) {
                     val idx = floor((y - rulerH) / trackH).toInt()
                     if (idx in eng.currentSong.tracks.indices) {
                         selectedTrackIndex = idx
-                        selectedClipId = eng.currentSong.tracks[idx].clips.firstOrNull()?.clipId
+                        val tr = eng.currentSong.tracks[idx]
+                        selectedClipId = tr.clips.firstOrNull()?.clipId
                         onTrackSelected?.invoke(idx)
+
+                        val trackTop = rulerH + idx * trackH
+                        val relY = y - trackTop
+                        val btnStartX = 8f * density
+                        val btnGap = 4f * density
+                        val btnW = (headerW - 16f * density - btnGap * 3f) / 4f
+
+                        when {
+                            relY in (19f * density)..(46f * density) -> {
+                                // Hit-test M / S / FX / W pills
+                                for (bIdx in 0 until 4) {
+                                    val bl = btnStartX + bIdx * (btnW + btnGap)
+                                    val br = bl + btnW
+                                    if (x in bl..br) {
+                                        when (bIdx) {
+                                            0 -> {
+                                                tr.muted = !tr.muted
+                                                onTrackMixChanged?.invoke()
+                                            }
+                                            1 -> {
+                                                tr.solo = !tr.solo
+                                                onTrackMixChanged?.invoke()
+                                            }
+                                            2 -> {
+                                                onOpenTrackFx?.invoke(idx)
+                                            }
+                                            3 -> {
+                                                tr.warpEnabled = !tr.warpEnabled
+                                                onTrackMixChanged?.invoke()
+                                            }
+                                        }
+                                        invalidate()
+                                        return true
+                                    }
+                                }
+                            }
+                            relY >= 46f * density -> {
+                                // Interactive horizontal Volume Fader drag
+                                parent?.requestDisallowInterceptTouchEvent(true)
+                                dragMode = 5
+                                dragTrackIdx = idx
+                                val faderL = 8f * density
+                                val faderR = headerW - 10f * density
+                                val frac = ((x - faderL) / max(1f, faderR - faderL)).coerceIn(0f, 1f)
+                                tr.volume = frac * 1.2f
+                                invalidate()
+                                return true
+                            }
+                        }
                         invalidate()
                     }
                     return true
@@ -719,6 +838,15 @@ class KocretTimelineView(context: Context) : View(context) {
             }
 
             MotionEvent.ACTION_MOVE -> {
+                if (dragMode == 5) {
+                    val tr = eng.currentSong.tracks.getOrNull(dragTrackIdx) ?: return true
+                    val faderL = 8f * density
+                    val faderR = headerW - 10f * density
+                    val frac = ((x - faderL) / max(1f, faderR - faderL)).coerceIn(0f, 1f)
+                    tr.volume = frac * 1.2f
+                    invalidate()
+                    return true
+                }
                 if (dragMode == 4) {
                     onSeek?.invoke(snapSec(secForX(x)))
                     invalidate()
@@ -765,6 +893,9 @@ class KocretTimelineView(context: Context) : View(context) {
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 parent?.requestDisallowInterceptTouchEvent(false)
+                if (dragMode == 5) {
+                    onTrackMixChanged?.invoke()
+                }
                 val cl = dragClip
                 if (cl != null && dragDidMove) {
                     val msg = when (dragMode) {

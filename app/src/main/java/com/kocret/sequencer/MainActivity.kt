@@ -76,6 +76,7 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
     private lateinit var performSectionTitle: TextView
     private lateinit var performPartsGrid: LinearLayout
     private lateinit var performLyricsText: TextView
+    private lateinit var performMixerContainer: LinearLayout
     private var performFontSizeSp = 17f
 
     // Tab 1: Arrange (Full DAW Waveform Editing)
@@ -598,68 +599,244 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
             orientation = LinearLayout.HORIZONTAL
             setPadding(dp(8), dp(6), dp(8), dp(6))
         }
-        // Left cockpit
+
+        // LEFT PANEL (macOS Parity): Live Teleprompter Lirik & Chord + Section Jump Bar
         val left = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = makeCardBg()
-            setPadding(dp(8), dp(6), dp(8), dp(6))
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.46f).apply { marginEnd = dp(6) }
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.56f).apply { marginEnd = dp(6) }
+        }
+
+        val headerRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(4))
+        }
+        val titleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         performBigTime = TextView(this).apply {
             text = "00:00.0  |  B1.1"
             setTextColor(Color.rgb(255, 200, 64))
-            textSize = 24f
+            textSize = 18f
             typeface = Typeface.MONOSPACE
         }
-        left.addView(performBigTime)
+        titleCol.addView(performBigTime)
 
         performSectionTitle = TextView(this).apply {
             text = "PART: INTRO"
             setTextColor(Color.rgb(74, 222, 128))
-            textSize = 15f
+            textSize = 12.5f
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(0, dp(2), 0, dp(6))
         }
-        left.addView(performSectionTitle)
+        titleCol.addView(performSectionTitle)
+        headerRow.addView(titleCol)
 
-        val partsScroll = ScrollView(this).apply {
+        headerRow.addView(makePill("Tr-") {
+            engine.currentSong.transposeSemitones = (engine.currentSong.transposeSemitones - 1).coerceIn(-12, 12)
+            updateTransposeLabelAndTeleprompter()
+        }.apply { layoutParams = LinearLayout.LayoutParams(dp(36), dp(26)).apply { marginEnd = dp(4) } })
+        headerRow.addView(makePill("Tr+") {
+            engine.currentSong.transposeSemitones = (engine.currentSong.transposeSemitones + 1).coerceIn(-12, 12)
+            updateTransposeLabelAndTeleprompter()
+        }.apply { layoutParams = LinearLayout.LayoutParams(dp(36), dp(26)).apply { marginEnd = dp(6) } })
+        headerRow.addView(makePill("A-") {
+            performFontSizeSp = max(12f, performFontSizeSp - 2f)
+            performLyricsText.textSize = performFontSizeSp
+        }.apply { layoutParams = LinearLayout.LayoutParams(dp(34), dp(26)).apply { marginEnd = dp(4) } })
+        headerRow.addView(makePill("A+") {
+            performFontSizeSp = kotlin.math.min(32f, performFontSizeSp + 2f)
+            performLyricsText.textSize = performFontSizeSp
+        }.apply { layoutParams = LinearLayout.LayoutParams(dp(34), dp(26)) })
+        left.addView(headerRow)
+
+        // Horizontal quick-jump Part buttons right above Lyrics
+        val partsHScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(4) }
+        }
+        performPartsGrid = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        partsHScroll.addView(performPartsGrid)
+        left.addView(partsHScroll)
+
+        // Main Lyrics & Chord Teleprompter
+        val lyrScroll = ScrollView(this).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
-        performPartsGrid = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        partsScroll.addView(performPartsGrid)
-        left.addView(partsScroll)
-        row.addView(left)
-
-        // Right teleprompter
-        val right = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = makeCardBg()
-            setPadding(dp(10), dp(6), dp(10), dp(6))
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.54f)
-        }
-        val lyrBar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
-        lyrBar.addView(TextView(this).apply {
-            text = "TELEPROMPTER LIRIK & CHORD"
-            setTextColor(Color.rgb(148, 163, 184))
-            textSize = 10.5f
-            typeface = Typeface.DEFAULT_BOLD
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        lyrBar.addView(makePill("A-") { performFontSizeSp = max(12f, performFontSizeSp - 2f); performLyricsText.textSize = performFontSizeSp }.apply { layoutParams = LinearLayout.LayoutParams(dp(34), dp(26)).apply { marginEnd = dp(4) } })
-        lyrBar.addView(makePill("A+") { performFontSizeSp = kotlin.math.min(32f, performFontSizeSp + 2f); performLyricsText.textSize = performFontSizeSp }.apply { layoutParams = LinearLayout.LayoutParams(dp(34), dp(26)) })
-        right.addView(lyrBar)
-
-        val lyrScroll = ScrollView(this).apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f) }
         performLyricsText = TextView(this).apply {
             setTextColor(Color.rgb(254, 240, 138))
             textSize = performFontSizeSp
             typeface = Typeface.MONOSPACE
-            setPadding(0, dp(6), 0, dp(12))
+            setPadding(0, dp(4), 0, dp(12))
         }
         lyrScroll.addView(performLyricsText)
-        right.addView(lyrScroll)
+        left.addView(lyrScroll)
+        row.addView(left)
+
+        // RIGHT PANEL (macOS Parity): Live Mixer Track Panel (Master, Groove, Click, Cue & All Audio Tracks)
+        val right = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = makeCardBg()
+            setPadding(dp(8), dp(6), dp(8), dp(6))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 0.44f)
+        }
+        val mixHdr = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(5))
+        }
+        mixHdr.addView(TextView(this).apply {
+            text = "MIXER TRACK LIVE"
+            setTextColor(Color.rgb(148, 163, 184))
+            textSize = 11f
+            typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        mixHdr.addView(makePill("Mixer Penuh", Color.rgb(34, 40, 56), Color.rgb(74, 96, 140), Color.WHITE, 9.5f) {
+            selectTab(2)
+        }.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(24)) })
+        right.addView(mixHdr)
+
+        val mixScroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        performMixerContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        mixScroll.addView(performMixerContainer)
+        right.addView(mixScroll)
         row.addView(right)
         return row
+    }
+
+    private fun buildPerformMixerRow(
+        title: String,
+        accent: Int,
+        volPct: Int,
+        muted: Boolean,
+        solo: Boolean,
+        onVol: (Int) -> Unit,
+        onMute: (() -> Unit)?,
+        onSolo: (() -> Unit)?,
+        onFx: (() -> Unit)? = null,
+        fxActive: Boolean = false
+    ): View {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.rgb(22, 26, 38))
+            setPadding(dp(8), dp(5), dp(8), dp(5))
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(5) }
+        }
+        val topRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        // Color stripe
+        topRow.addView(View(this).apply {
+            setBackgroundColor(accent)
+            layoutParams = LinearLayout.LayoutParams(dp(4), dp(16)).apply { marginEnd = dp(6) }
+        })
+        val nameTv = TextView(this).apply {
+            text = title.take(15)
+            setTextColor(Color.WHITE)
+            textSize = 10.5f
+            typeface = Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        topRow.addView(nameTv)
+
+        val volTv = TextView(this).apply {
+            text = "$volPct%"
+            setTextColor(if (muted) Color.rgb(248, 113, 113) else Color.rgb(148, 163, 184))
+            textSize = 9.5f
+            typeface = Typeface.MONOSPACE
+            setPadding(0, 0, dp(6), 0)
+        }
+        topRow.addView(volTv)
+
+        if (onMute != null) {
+            topRow.addView(makePill("M", if (muted) Color.rgb(185, 28, 28) else Color.rgb(34, 40, 56), Color.rgb(100, 116, 139), Color.WHITE, 9.5f, onMute).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(28), dp(22)).apply { marginEnd = dp(3) }
+            })
+        }
+        if (onSolo != null) {
+            topRow.addView(makePill("S", if (solo) Color.rgb(202, 138, 4) else Color.rgb(34, 40, 56), Color.rgb(100, 116, 139), Color.WHITE, 9.5f, onSolo).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(28), dp(22)).apply { marginEnd = dp(3) }
+            })
+        }
+        if (onFx != null) {
+            topRow.addView(makePill("FX", if (fxActive) Color.rgb(124, 58, 237) else Color.rgb(34, 40, 56), Color.rgb(139, 92, 246), Color.WHITE, 9f, onFx).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(30), dp(22))
+            })
+        }
+        card.addView(topRow)
+
+        val sb = SeekBar(this).apply {
+            max = 120
+            progress = volPct.coerceIn(0, 120)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                    volTv.text = "$p%"
+                    if (fromUser) onVol(p)
+                }
+                override fun onStartTrackingTouch(s: SeekBar?) {}
+                override fun onStopTrackingTouch(s: SeekBar?) {}
+            })
+        }
+        card.addView(sb)
+        return card
+    }
+
+    private fun rebuildPerformMixerUI() {
+        if (!::performMixerContainer.isInitialized) return
+        performMixerContainer.removeAllViews()
+
+        // Master
+        performMixerContainer.addView(buildPerformMixerRow(
+            "MASTER", Color.rgb(245, 158, 11), (engine.masterVolume * 100).toInt(), false, false,
+            onVol = { engine.masterVolume = it / 100f }, onMute = null, onSolo = null
+        ))
+        // Groove Bus
+        performMixerContainer.addView(buildPerformMixerRow(
+            "GROOVE BUS", Color.rgb(251, 191, 36), (engine.grooveVolume * 100).toInt(), engine.grooveMuted, engine.grooveSolo,
+            onVol = { engine.grooveVolume = it / 100f },
+            onMute = { engine.grooveMuted = !engine.grooveMuted; rebuildMixerUI() },
+            onSolo = { engine.grooveSolo = !engine.grooveSolo; rebuildMixerUI() }
+        ))
+        // Click & Cue
+        performMixerContainer.addView(buildPerformMixerRow(
+            "CLICK", Color.rgb(56, 189, 248), (engine.clickVolume * 100).toInt(), !engine.clickEnabled, false,
+            onVol = { engine.clickVolume = it / 100f },
+            onMute = { engine.clickEnabled = !engine.clickEnabled; refreshTransport(); rebuildMixerUI() },
+            onSolo = null
+        ))
+        performMixerContainer.addView(buildPerformMixerRow(
+            "CUE", Color.rgb(168, 85, 247), (engine.cueVolume * 100).toInt(), !engine.cueEnabled, false,
+            onVol = { engine.cueVolume = it / 100f },
+            onMute = { engine.cueEnabled = !engine.cueEnabled; rebuildMixerUI() },
+            onSolo = null
+        ))
+
+        // Audio Tracks
+        if (engine.currentSong.tracks.isEmpty()) {
+            performMixerContainer.addView(TextView(this).apply {
+                text = "Belum ada audio track. Tambahkan audio di tab Arrange."
+                setTextColor(Color.rgb(130, 145, 170))
+                textSize = 10f
+                setPadding(dp(4), dp(8), dp(4), dp(4))
+            })
+        } else {
+            for ((idx, tr) in engine.currentSong.tracks.withIndex()) {
+                performMixerContainer.addView(buildPerformMixerRow(
+                    tr.name, tr.color, (tr.volume * 100).toInt(), tr.muted, tr.solo,
+                    onVol = { tr.volume = it / 100f; timelineView.invalidate() },
+                    onMute = { tr.muted = !tr.muted; timelineView.invalidate(); rebuildMixerUI() },
+                    onSolo = { tr.solo = !tr.solo; timelineView.invalidate(); rebuildMixerUI() },
+                    onFx = { showTrackFxDialog(idx) },
+                    fxActive = tr.fx.hasActiveFx()
+                ))
+            }
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -743,6 +920,8 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
             engine = this@MainActivity.engine
             onSeek = { sec -> this@MainActivity.engine.seekToSec(sec); refreshTransport() }
             onClipModified = { msg -> setStatus(msg) }
+            onTrackMixChanged = { rebuildMixerUI() }
+            onOpenTrackFx = { idx -> showTrackFxDialog(idx) }
         }
         vScroll.addView(timelineView)
         hScroll.addView(vScroll)
@@ -793,6 +972,7 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
     }
 
     private fun rebuildMixerUI() {
+        rebuildPerformMixerUI()
         mixerChannelsContainer.removeAllViews()
         if (showingKitMixer) {
             for (kp in engine.kitPieces) {
@@ -827,12 +1007,14 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
         ))
 
         // Audio tracks
-        for (tr in engine.currentSong.tracks) {
+        for ((idx, tr) in engine.currentSong.tracks.withIndex()) {
             mixerChannelsContainer.addView(buildChannelCard(tr.name, tr.color, (tr.volume * 100).toInt(), tr.muted, tr.solo,
-                onVol = { tr.volume = it / 100f },
-                onMute = { tr.muted = !tr.muted; rebuildMixerUI() },
-                onSolo = { tr.solo = !tr.solo; rebuildMixerUI() },
-                extraInfo = if (tr.warpEnabled) "WARP" else "Audio"
+                onVol = { tr.volume = it / 100f; timelineView.invalidate() },
+                onMute = { tr.muted = !tr.muted; timelineView.invalidate(); rebuildMixerUI() },
+                onSolo = { tr.solo = !tr.solo; timelineView.invalidate(); rebuildMixerUI() },
+                extraInfo = if (tr.fx.hasActiveFx()) "FX ON" else if (tr.warpEnabled) "WARP" else "Audio",
+                onFx = { showTrackFxDialog(idx) },
+                fxActive = tr.fx.hasActiveFx()
             ))
         }
     }
@@ -870,7 +1052,9 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
         onVol: (Int) -> Unit,
         onMute: (() -> Unit)?,
         onSolo: (() -> Unit)?,
-        extraInfo: String
+        extraInfo: String,
+        onFx: (() -> Unit)? = null,
+        fxActive: Boolean = false
     ): View {
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -889,7 +1073,12 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
         }
         if (onSolo != null) {
             row.addView(makePill("S", if (solo) Color.rgb(202, 138, 4) else Color.rgb(34, 40, 56), Color.rgb(100, 116, 139), Color.WHITE, 10.5f, onSolo).apply {
-                layoutParams = LinearLayout.LayoutParams(dp(36), dp(26))
+                layoutParams = LinearLayout.LayoutParams(dp(32), dp(26)).apply { marginEnd = dp(4) }
+            })
+        }
+        if (onFx != null) {
+            row.addView(makePill("FX", if (fxActive) Color.rgb(124, 58, 237) else Color.rgb(34, 40, 56), Color.rgb(139, 92, 246), Color.WHITE, 10f, onFx).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(34), dp(26))
             })
         }
         card.addView(row)
@@ -1672,7 +1861,7 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
             val sel = (i == index)
             stylePill(tabButtons[i], if (sel) Color.rgb(245, 158, 11) else Color.rgb(34, 40, 56), if (sel) Color.rgb(253, 224, 71) else Color.rgb(66, 78, 108), if (sel) Color.BLACK else Color.WHITE)
         }
-        if (index == 2) rebuildMixerUI()
+        if (index == 0 || index == 2) rebuildMixerUI()
         if (index == 4) patternGridView.reloadGridLayout()
     }
 
@@ -1786,10 +1975,10 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
 
             if (!sec.isCueOnly) {
                 partNum++
-                performPartsGrid.addView(makePill("$partNum. ${sec.name}  •  ${sec.startSec.toInt()}s  [$repTxt]", sec.color, Color.WHITE, Color.BLACK, 12f) {
+                performPartsGrid.addView(makePill("$partNum. ${sec.name} [$repTxt]", sec.color, Color.WHITE, Color.BLACK, 10.5f) {
                     engine.seekToSec(sec.startSec)
                     performSectionTitle.text = "PART: ${sec.name.uppercase()}"
-                }.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(36)).apply { bottomMargin = dp(5) } })
+                }.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(26)).apply { marginEnd = dp(5) } })
             }
         }
         rebuildSectionEditorList()
@@ -2263,6 +2452,125 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
         timelineView.requestLayout()
         timelineView.invalidate()
         setStatus("Redo edit waveform pada '${tr.name}'.")
+    }
+
+    private fun showTrackFxDialog(trackIdx: Int) {
+        val tr = engine.currentSong.tracks.getOrNull(trackIdx) ?: return
+        timelineView.selectedTrackIndex = trackIdx
+        val scroll = ScrollView(this)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(10), dp(16), dp(10))
+            setBackgroundColor(Color.rgb(20, 24, 34))
+        }
+
+        // Quick DAW strip buttons: Mute, Solo, WARP, Edit Clip
+        val topRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(8))
+        }
+        lateinit var mBtn: TextView
+        lateinit var sBtn: TextView
+        lateinit var wBtn: TextView
+        fun refreshQuickBtns() {
+            stylePill(mBtn, if (tr.muted) Color.rgb(185, 28, 28) else Color.rgb(34, 40, 56), Color.rgb(100, 116, 139), Color.WHITE)
+            stylePill(sBtn, if (tr.solo) Color.rgb(202, 138, 4) else Color.rgb(34, 40, 56), Color.rgb(100, 116, 139), Color.WHITE)
+            stylePill(wBtn, if (tr.warpEnabled) Color.rgb(21, 128, 61) else Color.rgb(34, 40, 56), Color.rgb(74, 222, 128), Color.WHITE)
+        }
+        mBtn = makePill("MUTE") {
+            tr.muted = !tr.muted
+            refreshQuickBtns()
+            timelineView.invalidate()
+            rebuildMixerUI()
+        }.apply { layoutParams = LinearLayout.LayoutParams(0, dp(30), 1f).apply { marginEnd = dp(5) } }
+        sBtn = makePill("SOLO") {
+            tr.solo = !tr.solo
+            refreshQuickBtns()
+            timelineView.invalidate()
+            rebuildMixerUI()
+        }.apply { layoutParams = LinearLayout.LayoutParams(0, dp(30), 1f).apply { marginEnd = dp(5) } }
+        wBtn = makePill("WARP") {
+            tr.warpEnabled = !tr.warpEnabled
+            refreshQuickBtns()
+            timelineView.invalidate()
+            rebuildMixerUI()
+        }.apply { layoutParams = LinearLayout.LayoutParams(0, dp(30), 1f).apply { marginEnd = dp(5) } }
+        refreshQuickBtns()
+        topRow.addView(mBtn)
+        topRow.addView(sBtn)
+        topRow.addView(wBtn)
+        box.addView(topRow)
+
+        val fmtDb: (Int) -> String = { p ->
+            val d = p - 12
+            if (d > 0) "+${d} dB" else "$d dB"
+        }
+        val fmtPan: (Int) -> String = { p ->
+            val v = p - 100
+            when {
+                v < -2 -> "L${-v}"
+                v > 2 -> "R$v"
+                else -> "Center"
+            }
+        }
+
+        box.addView(makeSmallSlider("Volume", (tr.volume * 100).toInt(), 120, { "$it%" }) {
+            tr.volume = it / 100f
+            timelineView.invalidate()
+            rebuildMixerUI()
+        })
+        box.addView(makeSmallSlider("Pan", ((tr.pan + 1f) * 100f).toInt(), 200, fmtPan) {
+            tr.pan = (it - 100) / 100f
+            timelineView.invalidate()
+        })
+        box.addView(makeSmallSlider("EQ Low", (tr.fx.eqLowDb + 12f).toInt(), 24, fmtDb) {
+            tr.fx.eqLowDb = it - 12f
+            timelineView.invalidate()
+        })
+        box.addView(makeSmallSlider("EQ Mid", (tr.fx.eqMidDb + 12f).toInt(), 24, fmtDb) {
+            tr.fx.eqMidDb = it - 12f
+            timelineView.invalidate()
+        })
+        box.addView(makeSmallSlider("EQ High", (tr.fx.eqHighDb + 12f).toInt(), 24, fmtDb) {
+            tr.fx.eqHighDb = it - 12f
+            timelineView.invalidate()
+        })
+        box.addView(makeSmallSlider("Compressor", (tr.fx.compAmount * 100).toInt(), 100, { "$it%" }) {
+            tr.fx.compAmount = it / 100f
+            timelineView.invalidate()
+        })
+        box.addView(makeSmallSlider("Reverb", (tr.fx.reverbMix * 100).toInt(), 100, { "$it%" }) {
+            tr.fx.reverbMix = it / 100f
+            timelineView.invalidate()
+        })
+        box.addView(makeSmallSlider("Delay Mix", (tr.fx.delayMix * 100).toInt(), 100, { "$it%" }) {
+            tr.fx.delayMix = it / 100f
+            timelineView.invalidate()
+        })
+        box.addView(makeSmallSlider("Delay Time", (tr.fx.delayTimeMs - 80f).toInt().coerceIn(0, 670), 670, { "${it + 80} ms" }) {
+            tr.fx.delayTimeMs = (it + 80).toFloat()
+        })
+
+        scroll.addView(box)
+        AlertDialog.Builder(this)
+            .setTitle("Track FX & Mix — ${tr.name}")
+            .setView(scroll)
+            .setNeutralButton("Reset FX") { _, _ ->
+                tr.fx.reset()
+                tr.pan = 0f
+                timelineView.invalidate()
+                rebuildMixerUI()
+                setStatus("FX track '${tr.name}' di-reset ke flat.")
+            }
+            .setNegativeButton("Warp / Pitch") { _, _ ->
+                showEditTrackClipDialog()
+            }
+            .setPositiveButton("Selesai") { _, _ ->
+                timelineView.invalidate()
+                rebuildMixerUI()
+            }
+            .show()
     }
 
     private fun showEditTrackClipDialog() {
