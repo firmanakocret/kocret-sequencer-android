@@ -1734,14 +1734,17 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
             setTextColor(Color.rgb(255, 190, 64)); textSize = 11f; typeface = Typeface.DEFAULT_BOLD
             setPadding(0, dp(2), 0, dp(4))
         })
-        c1.addView(makePill("OBRA AI GPU — 4 & 6 Stem WAV", Color.rgb(30, 62, 92), Color.rgb(64, 166, 242)) {
-            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://obra.ai")))
-        }.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(28)).apply { bottomMargin = dp(4) } })
-        c1.addView(makePill("AudioCleaner AI — 6 Stem Gratis", Color.rgb(46, 41, 87), Color.rgb(148, 107, 242)) {
-            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://audiocleaner.ai/audio-splitter")))
-        }.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(28)).apply { bottomMargin = dp(4) } })
-        c1.addView(makePill("Vocuno AI — 4 Stem Cepat", Color.rgb(36, 66, 56), Color.rgb(64, 199, 140)) {
+        c1.addView(makePill("VocalRemover AI — 4 Stem Gratis (Tanpa Login)", Color.rgb(36, 66, 56), Color.rgb(64, 199, 140)) {
             startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://vocalremover.org/splitter-ai")))
+        }.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(28)).apply { bottomMargin = dp(4) } })
+        c1.addView(makePill("BTR AI — 4 & 6 Stem WAV (Tanpa Login)", Color.rgb(30, 62, 92), Color.rgb(64, 166, 242)) {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://beatstorapon.com/ai-stem-splitter")))
+        }.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(28)).apply { bottomMargin = dp(4) } })
+        c1.addView(makePill("AudioCleaner AI — Stem Splitter Gratis", Color.rgb(46, 41, 87), Color.rgb(148, 107, 242)) {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://audiocleaner.ai/ai-stem-splitter")))
+        }.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(28)).apply { bottomMargin = dp(4) } })
+        c1.addView(makePill("Fadr Stems — 4 Stem + BPM/Chord Gratis", Color.rgb(74, 42, 72), Color.rgb(244, 114, 182)) {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://fadr.com/stems")))
         }.apply { layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(28)).apply { bottomMargin = dp(5) } })
         c1.addView(makePill("Muat Hasil Stem ke Arrange", Color.rgb(242, 143, 26), Color.rgb(255, 190, 64), Color.BLACK) {
             selectTab(1); pickAudioTrack.launch(arrayOf("audio/*"))
@@ -2620,12 +2623,12 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
                     String.format(
                         "HP ini terdeteksi memiliki RAM %.1f GB (tersedia %.1f GB). " +
                         "Split Offline AI ONNX membutuhkan RAM minimal 6 GB agar hasil bersih tanpa force close.\n\n" +
-                        "Saran: gunakan tombol OBRA AI GPU / AudioCleaner AI / Vocuno AI di bawah, atau split di HP teman band lalu muat file WAV stem-nya di sini.",
+                        "Saran: gunakan tombol VocalRemover AI / BTR AI 6-Stem / AudioCleaner AI / Fadr Stems di bawah, atau split di HP teman band lalu muat file WAV stem-nya di sini.",
                         ram.totalGb, ram.availGb
                     )
                 )
                 .setPositiveButton("Pakai AI GPU Online") { _, _ ->
-                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://obra.ai")))
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://vocalremover.org/splitter-ai")))
                 }
                 .setNeutralButton("Tetap Coba") { _, _ ->
                     proceedOfflineSplitSourceChoice(fourStem)
