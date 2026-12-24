@@ -2873,7 +2873,7 @@ class MainActivity : AppCompatActivity(), KocretAudioListener {
             .setPositiveButton("Tambah") { _, _ ->
                 val nm = nameInput.text.toString().trim().ifEmpty { "Marker" }
                 val cueOnly = isCueCb.isChecked
-                val col = if (cueOnly) Color.rgb(168, 85, 247) else KocretPalette.sectionColor(engine.currentSong.sections.size)
+                val col = if (cueOnly) Color.rgb(168, 85, 247) else KocretPalette.sectionColors[engine.currentSong.sections.size % KocretPalette.sectionColors.size]
                 engine.currentSong.sections.add(KocretSection(nm, curSec, 1, cueOnly, col))
                 engine.currentSong.sections.sortBy { it.startSec }
                 refreshSectionsUI()
